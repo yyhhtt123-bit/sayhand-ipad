@@ -25,6 +25,12 @@ struct GlideScreenGeometry: Equatable {
             return .touch(TouchCommand(contactID: 0, point: try targetPoint(x: x, y: y), phase: nativePhase))
         case let .character(character):
             return .keyTap(.character(character), modifiers: [])
+        case .home:
+            return .buttonTap(.home)
+        case .openApp:
+            // Intercepted by CellUseRuntime's onOpenApp hook; never a
+            // native device command.
+            throw PhoneInputDelivery.Failure.invalidAction
         case .releaseAll:
             return .releaseAllInput
         }
