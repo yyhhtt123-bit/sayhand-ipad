@@ -10,7 +10,7 @@ final class OnDeviceAgentRun {
     struct Report: Encodable {
         let provider: String
         let apiVersion = 1
-        let capabilities = ["tap", "swipe", "typeText", "wait", "finish"]
+        let capabilities = ["tap", "swipe", "typeText", "home", "openApp", "wait", "finish"]
         var userConfirmedControlResult = false
         let executionMode: String
         let minimumBackgroundSeconds: Double
@@ -48,7 +48,7 @@ final class OnDeviceAgentRun {
             // the step if the frame content changed materially meanwhile
             // (maximumFrameChange, P1). Residual risk: video/animation can
             // false-positive that check; the user just repeats the request.
-            configuration.initialDelay = 2
+            configuration.initialDelay = 1
             configuration.decisionTimeout = 30
             configuration.maximumDecisionFrameAge = 35
             configuration.maximumFrameAge = 2.5
@@ -58,7 +58,7 @@ final class OnDeviceAgentRun {
             configuration.maximumDecisions = 40
             configuration.maximumInputs = 40
             configuration.maximumTaps = 40
-            configuration.afterTapDelay = 1.2
+            configuration.afterTapDelay = 0.8
             configuration.deliveryTimeout = 10
         }
         if extended { configuration.initialDelay = 60; configuration.runTimeout = 95 }
@@ -78,6 +78,15 @@ final class OnDeviceAgentRun {
             }
         }
         runtime.onEnded = onEnded
+        // Direct app launch via the paired app service, by display name
+        // (e.g. 微信). No icon hunting; failure stops the task clearly.
+        let launcher = PairedLauncher()
+        runtime.onOpenApp = { [weak self] name in
+            let (opened, _) = try await launcher.openApp(.installedApp(name.lowercased())) {
+                self?.runtime.active ?? false
+            }
+            guard opened else { throw GlideError("App launch failed: \(name)") }
+        }
     }
     func beginBackground(at time: Double) { runtime.start(at: time) }
     func receive(_ frame: RemoteDisplayFrame, inputReady: Bool) { runtime.receive(frame, inputReady: inputReady) }

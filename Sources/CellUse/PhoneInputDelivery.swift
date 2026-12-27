@@ -5,6 +5,8 @@ public enum PhoneInputEvent: Sendable, Equatable {
     case tap(x: Double, y: Double)
     case touch(x: Double, y: Double, phase: Phase)
     case character(Character)
+    case home
+    case openApp(name: String)
     case releaseAll
     public enum Phase: Sendable { case began, moved, ended }
 }
@@ -63,6 +65,8 @@ public enum PhoneInputEvent: Sendable, Equatable {
                     try await send(.character(character))
                     if !acknowledgesKeyRelease { try await sleep(0.020) }
                 }
+            case .home: try await send(.home)
+            case let .openApp(name): try await send(.openApp(name: name))
             case .wait, .finish: throw Failure.invalidAction
             }
             try check()

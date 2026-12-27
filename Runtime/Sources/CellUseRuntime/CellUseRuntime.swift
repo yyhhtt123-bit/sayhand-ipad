@@ -14,6 +14,9 @@ public final class CellUseRuntime {
     public var onUpdate: ((PhoneActionRunner.Snapshot) -> Void)?
     public var onObservation: ((RemoteDisplayFrame, PhoneActionRunner.Snapshot) -> Void)?
     public var onEnded: (() -> Void)?
+    /// App-launch hook supplied by the app target (paired app service).
+    /// Receives the display name; throws when the app cannot be opened.
+    public var onOpenApp: ((String) async throws -> Void)?
     private var runner: PhoneActionRunner
     private let agent: any PhoneAgent
     private let session: DeviceSession
@@ -22,6 +25,7 @@ public final class CellUseRuntime {
     private var endedNotified = false
     private var latestFrame: RemoteDisplayFrame?
     private var currentInputReady = false
+    private var launchFailed = false
     public var runID: UUID { snapshot.runID }
     public var active: Bool { runner.active || snapshot.status == .idle }
 
@@ -122,12 +126,23 @@ public final class CellUseRuntime {
                             }
                             return true
                         }, send: { event in
-                            try await self.session.command(Self.nativeCommand(event, width: command.imageWidth, height: command.imageHeight))
+                            if case let .openApp(name) = event {
+                                guard let onOpenApp = self.onOpenApp else {
+                                    throw PhoneInputDelivery.Failure.invalidAction
+                                }
+                                do { try await onOpenApp(name) }
+                                catch { self.launchFailed = true; throw error }
+                            } else {
+                                try await self.session.command(Self.nativeCommand(event, width: command.imageWidth, height: command.imageHeight))
+                            }
                         })
                         guard !Task.isCancelled else { return }
                         self.runner.acknowledge(command: command.id, accepted: true, now: ProcessInfo.processInfo.systemUptime)
                     } catch {
-                        if frameGate?.deliveryFrameChanged == true {
+                        if self.launchFailed {
+                            self.launchFailed = false
+                            self.cancel("appLaunchFailed")
+                        } else if frameGate?.deliveryFrameChanged == true {
                             // Nothing was delivered; report the real reason
                             // instead of deliveryUncertainNoRetry.
                             self.cancel("screenChangedDuringDecision")
@@ -157,6 +172,8 @@ public final class CellUseRuntime {
             let nativePhase: TouchPhase = switch phase { case .began: .began; case .moved: .moved; case .ended: .ended }
             return .touch(TouchCommand(contactID: 0, point: point(x, y), phase: nativePhase))
         case let .character(character): return .keyTap(.character(character), modifiers: [])
+        case .home: return .buttonTap(.home)
+        case .openApp: return .releaseAllInput // intercepted before nativeCommand
         case .releaseAll: return .releaseAllInput
         }
     }

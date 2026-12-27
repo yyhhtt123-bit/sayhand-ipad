@@ -577,6 +577,8 @@ final class DeepSeekCallController {
         case "invalidWait", "invalidTap", "invalidSwipe", "unsupportedText": "模型给出了无效操作，已停止。"
         case "staleDecision": "决策时画面已过期，已停止。"
         case "screenChangedDuringDecision": "画面已变化，已取消这一步，请再说一次。"
+        case "appLaunchFailed": "没能打开这个 App（可能没安装或名称对不上），已停止。请确认 App 名称再说一次。"
+        case "invalidAppName": "App 名称无效，已停止。"
         case nil: "未知原因。"
         default: "已停止（\(reason ?? "")）。"
         }
