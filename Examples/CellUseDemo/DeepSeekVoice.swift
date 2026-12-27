@@ -30,27 +30,33 @@ struct DeepSeekASRClient: Sendable {
         }
     }
 
-    func transcribe(wav: Data, key: String, baseURL: String) async throws -> String {
+    /// `allowRetry` is false for short segments (likely “停”): retrying
+    /// would delay a stop command more than it helps.
+    func transcribe(wav: Data, key: String, baseURL: String,
+                    allowRetry: Bool = true) async throws -> String {
         guard let url = DeepSeekEndpoints.asrURL(baseURL: baseURL) else {
             throw Failure.invalidBaseURL
         }
         var lastError: Error = Failure.invalidResponse
-        for attempt in 0..<2 {
+        let attempts = allowRetry ? 2 : 1
+        for attempt in 0..<attempts {
             do {
-                return try await send(url: url, wav: wav, key: key)
+                // First attempt 15 s; the single retry gets 10 s.
+                return try await send(url: url, wav: wav, key: key,
+                                      timeout: attempt == 0 ? 15 : 10)
             } catch is CancellationError {
                 throw CancellationError()
             } catch let failure as Failure {
                 lastError = failure
                 if case .http(let code) = failure, code == 429 || (500...599).contains(code),
-                   attempt == 0 {
+                   attempt + 1 < attempts {
                     try await Task.sleep(for: .milliseconds(600))
                     continue
                 }
                 throw failure
             } catch {
                 lastError = error
-                if attempt == 0 {
+                if attempt + 1 < attempts {
                     try await Task.sleep(for: .milliseconds(600))
                     continue
                 }
@@ -60,7 +66,7 @@ struct DeepSeekASRClient: Sendable {
         throw lastError
     }
 
-    private func send(url: URL, wav: Data, key: String) async throws -> String {
+    private func send(url: URL, wav: Data, key: String, timeout: TimeInterval) async throws -> String {
         let boundary = "sayhand-" + UUID().uuidString
         var body = Data()
         body.append(Data("--\(boundary)\r\n".utf8))
@@ -71,7 +77,7 @@ struct DeepSeekASRClient: Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 30
+        request.timeoutInterval = timeout
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
@@ -133,6 +139,10 @@ final class VoiceSegmenter: @unchecked Sendable {
     struct Output {
         var segments: [Data] = []
         var speechStarted = false
+        /// A started segment was discarded as too short. Every
+        /// speechStarted must be matched by a segment or this, or the
+        /// controller's isSpeaking state sticks.
+        var speechDiscarded = false
     }
 
     private let lock = NSLock()
@@ -144,6 +154,7 @@ final class VoiceSegmenter: @unchecked Sendable {
     private var loudStreak = 0
     private var silenceSeconds = 0.0
     private var speechSeconds = 0.0
+    private var peakRMS: Float = 0
     private var resamplePhase = 0.0
     private var previousSample: Float = 0
 
@@ -159,6 +170,7 @@ final class VoiceSegmenter: @unchecked Sendable {
         loudStreak = 0
         silenceSeconds = 0
         speechSeconds = 0
+        peakRMS = 0
         resamplePhase = 0
         previousSample = 0
     }
@@ -205,11 +217,13 @@ final class VoiceSegmenter: @unchecked Sendable {
                 speechSeconds = duration * Double(loudStreak)
                 silenceSeconds = 0
                 loudStreak = 0
+                peakRMS = rms
             }
             return output
         }
 
         segment.append(contentsOf: chunk)
+        peakRMS = max(peakRMS, rms)
         if rms >= endThreshold {
             speechSeconds += duration
             silenceSeconds = 0
@@ -223,22 +237,28 @@ final class VoiceSegmenter: @unchecked Sendable {
             segment.removeAll()
             speechSeconds = 0
             silenceSeconds = 0
+            peakRMS = rms
         } else if silenceSeconds >= 1.1 {
             // Minimum segment 0.4 s overall, but only 0.15 s of actual
             // speech so a short command like “停” is not discarded while
-            // clicks (two loud buffers, then silence) still are.
-            if segmentSeconds >= 0.4 && speechSeconds >= 0.15 {
+            // clicks (two loud buffers, then silence) still are. A clearly
+            // loud burst only needs 0.08 s: a shouted “停” is short.
+            let minimumSpeech = peakRMS >= startThreshold * 2 ? 0.08 : 0.15
+            if segmentSeconds >= 0.4 && speechSeconds >= minimumSpeech {
                 // Trim trailing silence, keep a 0.15 s tail.
                 let trim = Int(max(0, silenceSeconds - 0.15) * targetRate)
                 let kept = trim > 0 && trim < segment.count
                     ? Array(segment.dropLast(trim)) : segment
                 output.segments.append(WAVEncoder.encode(samples: kept))
+            } else {
+                output.speechDiscarded = true
             }
             segment.removeAll()
             speaking = false
             speechSeconds = 0
             silenceSeconds = 0
             loudStreak = 0
+            peakRMS = 0
         }
         return output
     }
@@ -274,6 +294,7 @@ final class VoiceSegmenter: @unchecked Sendable {
 enum VoiceEvent: Sendable {
     case segment(Data)
     case speechStarted
+    case speechDiscarded
     case interrupted
     case resumed
     case failed(String)
@@ -371,7 +392,31 @@ final class DeepSeekVoiceListener {
         }
         let segmenter = self.segmenter
         let continuation = self.continuation
-        node.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+        node.installTap(onBus: 0, bufferSize: 2048, format: format,
+                        block: Self.tapBlock(segmenter: segmenter, continuation: continuation))
+        tapInstalled = true
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            // Don't leave a tap installed on a dead engine.
+            node.removeTap(onBus: 0)
+            tapInstalled = false
+            throw error
+        }
+    }
+
+    /// Built nonisolated (same pattern as MicrophoneCheck.meter) so the tap
+    /// closure never inherits main-actor isolation: it runs on the audio
+    /// thread and only touches the lock-guarded segmenter and the Sendable
+    /// stream continuation. NOTE (deferred P1-2): mixing/downsampling/WAV
+    /// encoding still happen on this thread; moving them to a worker queue
+    /// is a larger refactor.
+    nonisolated private static func tapBlock(
+        segmenter: VoiceSegmenter,
+        continuation: AsyncStream<VoiceEvent>.Continuation?
+    ) -> AVAudioNodeTapBlock {
+        { buffer, _ in
             guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { return }
             let frameCount = Int(buffer.frameLength)
             let channelCount = Int(buffer.format.channelCount)
@@ -386,27 +431,39 @@ final class DeepSeekVoiceListener {
             if output.speechStarted {
                 continuation?.yield(.speechStarted)
             }
+            if output.speechDiscarded {
+                continuation?.yield(.speechDiscarded)
+            }
             for segment in output.segments {
                 continuation?.yield(.segment(segment))
             }
         }
-        tapInstalled = true
-        engine.prepare()
-        try engine.start()
     }
 
-    private func restartEngine() {
-        guard isListening, !isPaused else { return }
+    /// Returns true only when the engine is actually running again;
+    /// `isPaused` is cleared here, after success, never before.
+    @discardableResult
+    private func restartEngine() -> Bool {
+        guard isListening else { return false }
         engine.stop()
         segmenter.reset()
         do {
             try AVAudioSession.sharedInstance().setActive(true)
             try installTapAndStart()
+            isPaused = false
+            isSpeaking = false
             continuation?.yield(.resumed)
+            return true
         } catch {
-            continuation?.yield(.failed("麦克风重启失败，通话已暂停。"))
-            isPaused = true
+            return false
         }
+    }
+
+    /// The mic is dead: tell the controller, then fully stop so
+    /// isListening never claims we hear the user when we do not.
+    private func stopAfterFailure(_ message: String) {
+        continuation?.yield(.failed(message))
+        stop()
     }
 
     private func installObservers() {
@@ -428,11 +485,10 @@ final class DeepSeekVoiceListener {
                     self.continuation?.yield(.interrupted)
                 case .ended:
                     let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-                    self.isPaused = false
-                    if options.contains(.shouldResume) {
-                        self.restartEngine()
+                    if options.contains(.shouldResume), self.restartEngine() {
+                        // restartEngine cleared isPaused only after success.
                     } else {
-                        self.continuation?.yield(.failed("音频被打断且未能自动恢复，请回 App 重新开始通话。"))
+                        self.stopAfterFailure("音频被打断且未能自动恢复，通话已结束。请回 App 重新开始通话。")
                     }
                 default:
                     break
@@ -444,7 +500,9 @@ final class DeepSeekVoiceListener {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isListening, !self.isPaused else { return }
-                self.restartEngine()
+                if !self.restartEngine() {
+                    self.stopAfterFailure("麦克风重启失败，通话已结束。请回 App 重新开始通话。")
+                }
             }
         })
     }

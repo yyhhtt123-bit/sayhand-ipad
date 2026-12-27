@@ -11,15 +11,36 @@ struct DeepSeekKeyVault {
          kSecAttrAccount as String: "apiKey"]
     }
 
-    func read() -> String? {
+    enum KeyReadResult {
+        case found(String)
+        case notSaved
+        /// Keychain error, e.g. errSecInteractionNotAllowed while locked
+        /// (the key is WhenUnlockedThisDeviceOnly). Distinct from notSaved
+        /// so the UI can say “可能锁屏” instead of silently dropping speech.
+        case unavailable(OSStatus)
+    }
+
+    func readResult() -> KeyReadResult {
         var q = query
         q[kSecReturnData as String] = true
         var item: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let key = String(data: data, encoding: .utf8),
-              !key.isEmpty else { return nil }
-        return key
+        let status = SecItemCopyMatching(q as CFDictionary, &item)
+        switch status {
+        case errSecSuccess:
+            guard let data = item as? Data,
+                  let key = String(data: data, encoding: .utf8),
+                  !key.isEmpty else { return .unavailable(status) }
+            return .found(key)
+        case errSecItemNotFound:
+            return .notSaved
+        default:
+            return .unavailable(status)
+        }
+    }
+
+    func read() -> String? {
+        if case .found(let key) = readResult() { return key }
+        return nil
     }
 
     func write(_ key: String) throws {
@@ -51,7 +72,7 @@ enum DeepSeekSettingsError: Error {
     var chineseMessage: String {
         switch self {
         case .keychain: "无法保存 API Key，请解锁 iPad 后重试。"
-        case .invalidBaseURL: "Base URL 无效，请检查设置（例如 https://api.deepseek.com）。"
+        case .invalidBaseURL: "Base URL 无效：必须使用 https（本机 localhost 除外），例如 https://api.deepseek.com。"
         }
     }
 }
@@ -71,8 +92,11 @@ enum DeepSeekEndpoints {
         while value.hasSuffix("/") { value.removeLast() }
         guard let url = URL(string: value),
               let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http",
-              url.host != nil else { return nil }
+              let host = url.host?.lowercased() else { return nil }
+        // The API key travels in the Authorization header: HTTPS only,
+        // except loopback for a local proxy during development.
+        let isLoopback = ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)
+        guard scheme == "https" || (scheme == "http" && isLoopback) else { return nil }
         return value
     }
 
@@ -115,6 +139,8 @@ final class DeepSeekSettings {
     }
 
     func currentKey() -> String? { vault.read() }
+
+    func currentKeyResult() -> DeepSeekKeyVault.KeyReadResult { vault.readResult() }
 
     /// `key` empty means "keep the saved key" so the settings sheet never
     /// has to display the existing secret.

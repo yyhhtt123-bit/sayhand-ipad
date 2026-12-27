@@ -38,12 +38,18 @@ final class OnDeviceAgentRun {
             configuration.maximumDecisions = 4
         }
         if demo == "DeepSeek" {
-            // Voice task on a live call session: generous decision budget
-            // for the vision model, up to 40 steps / 5 minutes per task.
+            // Voice task on a live call session: up to 40 steps / 5 minutes
+            // per task. Decision budget is tight on purpose (P0-4): a tap
+            // decided from a stale screenshot can hit the wrong control if
+            // the page changed meanwhile. 30 s is still generous for
+            // effort-none DeepSeek steps (typically 2-6 s); the runner also
+            // rejects decisions whose frame is >35 s old and requires a
+            // fresh frame (<=2.5 s) before acting. Residual risk: frame
+            // *content* change inside that window is not detected.
             configuration.initialDelay = 2
-            configuration.decisionTimeout = 75
-            configuration.maximumDecisionFrameAge = 80
-            configuration.maximumFrameAge = 6
+            configuration.decisionTimeout = 30
+            configuration.maximumDecisionFrameAge = 35
+            configuration.maximumFrameAge = 2.5
             configuration.frameTimeout = 20
             configuration.runTimeout = 300
             configuration.maximumDecisions = 40

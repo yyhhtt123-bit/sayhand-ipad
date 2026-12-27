@@ -23,7 +23,17 @@ final class DeepSeekCallController {
     private(set) var transcript = ""
     private(set) var log: [LogEntry] = []
     private(set) var queuedGoal: String?
-    private(set) var pendingConfirmWhat: String?
+    private(set) var disconnected = false
+
+    /// A parked irreversible action, bound to the goal that produced it
+    /// and expiring 120 s after it was asked.
+    struct PendingConfirm {
+        let goal: String
+        let what: String
+        let createdAt: Date
+    }
+    private(set) var pendingConfirm: PendingConfirm?
+    var pendingConfirmWhat: String? { pendingConfirm?.what }
     var showSettings = false
     var showSetup = false
 
@@ -37,14 +47,21 @@ final class DeepSeekCallController {
     @ObservationIgnored private var consumeTask: Task<Void, Never>?
     @ObservationIgnored private var idleTask: Task<Void, Never>?
     @ObservationIgnored private var asrChain: Task<Void, Never>?
+    /// Every in-flight ASR task, so hangup cancels all of them — cancelling
+    /// only the chain tail orphans the earlier ones (P0-2).
+    @ObservationIgnored private var asrTasks: [UUID: Task<Void, Never>] = [:]
+    /// Identifies the current call; ASR results captured under an older ID
+    /// are dropped as stale even if a new call has already started.
+    @ObservationIgnored private var callSessionID = UUID()
     @ObservationIgnored private var currentGoal: String?
-    @ObservationIgnored private var pendingConfirmGoal: String?
+    @ObservationIgnored private var lastTaskFailed = false
+    @ObservationIgnored private var keyReadFailureLogged = false
     @ObservationIgnored private var isBackground = false
     @ObservationIgnored private var wired = false
 
     var statusText: String {
         if starting { return "连接中" }
-        if !callActive { return "未连接" }
+        if !callActive { return disconnected ? "连接已断开" : "未连接" }
         if listener.isPaused { return "已暂停" }
         if taskRunning { return "执行中" }
         if asrBusy { return "识别中" }
@@ -61,6 +78,13 @@ final class DeepSeekCallController {
         model.onDeepSeekTaskEnded = { [weak self] status, reason in
             self?.handleTaskEnded(status: status, reason: reason)
         }
+        model.onDeepSeekSessionEnded = { [weak self] in
+            guard let self, self.callActive || self.starting else { return }
+            self.notifyIfBackground(title: "连接已断开",
+                                    body: "与 iPad 的控制连接已断开，通话已结束，麦克风已停止聆听。")
+            self.endCall(reason: "连接已断开，通话已结束，麦克风已停止聆听。请回 App 重新开始通话。",
+                         disconnected: true)
+        }
     }
 
     // MARK: - Scene
@@ -75,7 +99,8 @@ final class DeepSeekCallController {
         }
         // A goal queued while foregrounded starts once the user is back in
         // the target app.
-        if phase == .background, callActive, !taskRunning, let queued = queuedGoal {
+        if phase == .background, callActive, !taskRunning,
+           pendingConfirm == nil, let queued = queuedGoal {
             queuedGoal = nil
             startTask(queued)
         }
@@ -86,12 +111,22 @@ final class DeepSeekCallController {
     func startCall() {
         guard !callActive, !starting else { return }
         wireCallbacksIfNeeded()
-        guard settings.currentKey() != nil else {
+        switch settings.currentKeyResult() {
+        case .found:
+            break
+        case .notSaved:
             appendLog("还没有保存 DeepSeek API Key，请先在设置里填写。")
             showSettings = true
             return
+        case .unavailable:
+            appendLog("读不到 API Key（可能锁屏），请解锁 iPad 后重试。")
+            return
         }
         starting = true
+        disconnected = false
+        keyReadFailureLogged = false
+        callSessionID = UUID()
+        let sessionID = callSessionID
         Task { @MainActor in
             defer { starting = false }
             _ = try? await UNUserNotificationCenter.current()
@@ -100,6 +135,7 @@ final class DeepSeekCallController {
                 appendLog(DeepSeekVoiceListener.Failure.permissionDenied.chineseMessage)
                 return
             }
+            guard callSessionID == sessionID else { return }
             do {
                 let choice = vpnChoice
                 try await model.restorePhone {
@@ -107,6 +143,11 @@ final class DeepSeekCallController {
                 }
             } catch {
                 handleRestoreFailure(error)
+                return
+            }
+            guard callSessionID == sessionID, !callActive else {
+                // Hung up while connecting; don't resurrect the call.
+                await model.stop()
                 return
             }
             do {
@@ -123,24 +164,34 @@ final class DeepSeekCallController {
                 }
             } catch let failure as DeepSeekVoiceListener.Failure {
                 appendLog(failure.chineseMessage)
+                // Release the control connection we just restored.
+                await model.stop()
             } catch {
                 appendLog("麦克风启动失败：\(error.localizedDescription)")
+                await model.stop()
             }
         }
     }
 
-    func endCall(reason: String = "通话已结束，麦克风已停止聆听。") {
+    func endCall(reason: String = "通话已结束，麦克风已停止聆听。",
+                 disconnected: Bool = false) {
         guard callActive || starting else { return }
         callActive = false
+        self.disconnected = disconnected
         model.deepSeekCallActive = false
         queuedGoal = nil
-        pendingConfirmWhat = nil
-        pendingConfirmGoal = nil
+        pendingConfirm = nil
         currentGoal = nil
+        lastTaskFailed = false
+        // Invalidate the call session first so any ASR result still in
+        // flight is dropped as stale, then cancel every tracked task.
+        callSessionID = UUID()
         idleTask?.cancel()
         idleTask = nil
         consumeTask?.cancel()
         consumeTask = nil
+        for task in asrTasks.values { task.cancel() }
+        asrTasks.removeAll()
         asrChain?.cancel()
         asrChain = nil
         listener.stop()
@@ -196,28 +247,73 @@ final class DeepSeekCallController {
             listener.setSpeaking(false)
             resetIdleTimer()
             transcribe(wav)
+        case .speechDiscarded:
+            listener.setSpeaking(false)
         case .interrupted:
             appendLog("音频被打断（如来电），聆听已暂停。")
         case .resumed:
             appendLog("聆听已恢复。")
         case .failed(let message):
-            appendLog(message)
+            if callActive, !listener.isListening {
+                // Mic died (interruption / restart failure): end the call
+                // instead of pretending to listen.
+                notifyIfBackground(title: "通话已结束", body: message)
+                endCall(reason: message)
+            } else {
+                appendLog(message)
+            }
         }
     }
 
     private func transcribe(_ wav: Data) {
-        guard let key = settings.currentKey() else { return }
+        let key: String
+        switch settings.currentKeyResult() {
+        case .found(let value):
+            key = value
+        case .notSaved:
+            if !keyReadFailureLogged {
+                keyReadFailureLogged = true
+                appendLog("还没有保存 API Key，这句语音已丢弃。请在设置里填写。")
+            }
+            return
+        case .unavailable:
+            if !keyReadFailureLogged {
+                keyReadFailureLogged = true
+                appendLog("读不到 API Key（可能锁屏），这句语音已丢弃。解锁后重试。")
+            }
+            return
+        }
         let baseURL = settings.baseURL
-        let previous = asrChain
+        let sessionID = callSessionID
+        // WAV is 24 kHz mono 16-bit, so duration follows from byte count.
+        // Short segments (likely “停”) bypass the serial chain so a stop
+        // command is never queued behind a long utterance's recognition.
+        let duration = Double(max(0, wav.count - 44)) / 2 / 24000
+        let priority = duration < 1.5
+        let previous = priority ? nil : asrChain
         asrInFlight += 1
-        asrChain = Task { @MainActor [weak self] in
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
             await previous?.value
             guard let self else { return }
-            defer { self.asrInFlight = max(0, self.asrInFlight - 1) }
-            guard self.callActive else { return }
+            defer {
+                self.asrTasks[taskID] = nil
+                if self.callSessionID == sessionID {
+                    self.asrInFlight = max(0, self.asrInFlight - 1)
+                }
+            }
+            guard self.callActive, self.callSessionID == sessionID else {
+                self.appendLog("已丢弃上一通通话的语音识别结果。")
+                return
+            }
             do {
-                let text = try await self.asr.transcribe(wav: wav, key: key, baseURL: baseURL)
-                guard self.callActive else { return }
+                let text = try await self.asr.transcribe(
+                    wav: wav, key: key, baseURL: baseURL,
+                    allowRetry: duration >= 2)
+                guard self.callActive, self.callSessionID == sessionID else {
+                    self.appendLog("已丢弃上一通通话的语音识别结果。")
+                    return
+                }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     self.appendLog("没听清，请再说一次。")
@@ -229,11 +325,15 @@ final class DeepSeekCallController {
             } catch is CancellationError {
                 // Call ended while transcribing.
             } catch let failure as DeepSeekASRClient.Failure {
+                guard self.callSessionID == sessionID else { return }
                 self.appendLog(failure.chineseMessage)
             } catch {
+                guard self.callSessionID == sessionID else { return }
                 self.appendLog("语音识别失败，请检查网络后重试。")
             }
         }
+        asrTasks[taskID] = task
+        if !priority { asrChain = task }
     }
 
     private func handleUtterance(_ text: String) {
@@ -243,26 +343,36 @@ final class DeepSeekCallController {
             stopCurrentTask(reason: "已停止当前任务。")
             return
         }
-        if pendingConfirmWhat != nil {
+        if let pending = pendingConfirm {
+            // Strict confirmation (P0-1): only an explicit confirm phrase
+            // counts. 嗯/好/行/可以 alone must never authorize an
+            // irreversible tap.
+            let confirmWords: Set<String> = ["确认", "确认执行", "就这么做", "执行吧"]
             let denyWords: Set<String> = ["不要", "取消", "不行", "别", "不用了"]
-            let confirmWords: Set<String> = ["确认", "可以", "继续", "好", "好的", "行", "对", "是的", "嗯", "执行"]
-            if !candidates.isDisjoint(with: denyWords) {
-                pendingConfirmWhat = nil
-                pendingConfirmGoal = nil
+            let isConfirm = !candidates.isDisjoint(with: confirmWords)
+            let isDeny = !candidates.isDisjoint(with: denyWords)
+            if Date().timeIntervalSince(pending.createdAt) > 120 {
+                pendingConfirm = nil
+                appendLog("待确认的操作已过期（超过 2 分钟），已取消：\(pending.what)")
+                if isConfirm || isDeny { return }
+                // Fall through: treat as a fresh instruction.
+            } else if isDeny {
+                pendingConfirm = nil
                 appendLog("已取消待确认的操作。")
                 return
-            }
-            if !candidates.isDisjoint(with: confirmWords),
-               let goal = pendingConfirmGoal, let what = pendingConfirmWhat {
-                pendingConfirmWhat = nil
-                pendingConfirmGoal = nil
+            } else if isConfirm {
+                pendingConfirm = nil
                 appendLog("已确认，继续执行。")
-                submitGoal(goal + "\n用户已确认：\(what)，继续执行该操作，不要再次询问确认。")
+                submitGoal(pending.goal
+                    + "\n\(DeepSeekAgent.confirmedMarkerPrefix)\(pending.what)"
+                    + "。只执行这一次已确认的操作；其他不可逆操作仍须再次确认。")
                 return
+            } else {
+                // A different instruction explicitly cancels the pending
+                // confirmation instead of silently replacing it.
+                pendingConfirm = nil
+                appendLog("已取消待确认的操作（\(pending.what)），改为执行新指令。")
             }
-            // A different instruction supersedes the pending confirmation.
-            pendingConfirmWhat = nil
-            pendingConfirmGoal = nil
         }
         submitGoal(text)
     }
@@ -308,12 +418,20 @@ final class DeepSeekCallController {
 
     private func startTask(_ goal: String) {
         guard callActive else { return }
-        guard let key = settings.currentKey() else {
+        let key: String
+        switch settings.currentKeyResult() {
+        case .found(let value):
+            key = value
+        case .notSaved:
             appendLog("API Key 已被清除，请在设置里重新填写。")
             showSettings = true
             return
+        case .unavailable:
+            appendLog("读不到 API Key（可能锁屏），任务未开始。解锁后重试。")
+            return
         }
         currentGoal = goal
+        lastTaskFailed = false
         if model.startDeepSeekTask(goal: goal, key: key,
                                    baseURL: settings.baseURL, model: settings.model) {
             taskRunning = true
@@ -329,8 +447,7 @@ final class DeepSeekCallController {
     func stopCurrentTask(reason: String = "已停止当前任务。") {
         let hadQueued = queuedGoal != nil
         queuedGoal = nil
-        pendingConfirmWhat = nil
-        pendingConfirmGoal = nil
+        pendingConfirm = nil
         if taskRunning {
             model.cancelDeepSeekTask()
             appendLog(reason)
@@ -345,20 +462,41 @@ final class DeepSeekCallController {
         guard callActive else { return }
         if status.hasPrefix(DeepSeekAgent.needsConfirmPrefix) {
             let what = String(status.dropFirst(DeepSeekAgent.needsConfirmPrefix.count))
-            pendingConfirmWhat = what
-            pendingConfirmGoal = currentGoal ?? transcript
-            appendLog("需要确认：\(what)。说“确认”继续，说“不要”取消。")
+            pendingConfirm = PendingConfirm(goal: currentGoal ?? transcript,
+                                            what: what, createdAt: Date())
+            appendLog("需要确认：\(what)。说“确认”继续，说“不要”取消（2 分钟内有效）。")
             notifyIfBackground(title: "需要你的确认", body: "\(what)。回到 Sayhand iPad 或直接说“确认”。")
+        } else if status.hasPrefix(DeepSeekAgent.taskFailedPrefix) {
+            lastTaskFailed = true
+            appendLog(String(status.dropFirst(DeepSeekAgent.taskFailedPrefix.count)))
         } else if !status.isEmpty {
             appendLog(status)
         }
     }
 
+    @discardableResult
+    private func expirePendingConfirmIfNeeded() -> Bool {
+        guard let pending = pendingConfirm,
+              Date().timeIntervalSince(pending.createdAt) > 120 else { return false }
+        pendingConfirm = nil
+        appendLog("待确认的操作已过期（超过 2 分钟），已取消：\(pending.what)")
+        return true
+    }
+
     private func handleTaskEnded(status: PhoneActionRunner.Status, reason: String?) {
         taskRunning = false
         guard callActive else { return }
-        if pendingConfirmWhat != nil {
+        expirePendingConfirmIfNeeded()
+        if pendingConfirm != nil {
             // Parked for confirmation; the finish was the agent asking.
+            // Queued tasks must not auto-start and change the screen the
+            // user is about to confirm against.
+            if queuedGoal != nil {
+                appendLog("有排队任务，等待确认期间暂不启动。")
+            }
+        } else if status == .completed && lastTaskFailed {
+            appendLog("任务未完成。继续说话可下达下一个任务。")
+            notifyIfBackground(title: "任务未完成", body: currentGoal ?? "任务未完成。")
         } else if status == .completed {
             appendLog("任务完成。继续说话可下达下一个任务。")
             notifyIfBackground(title: "任务完成", body: currentGoal ?? "任务已完成。")
@@ -369,11 +507,13 @@ final class DeepSeekCallController {
             }
         }
         currentGoal = nil
+        lastTaskFailed = false
         if reason == "sessionEnded" {
-            endCall(reason: "与 iPad 的控制连接已断开，通话已结束。请回 App 重新开始通话。")
+            endCall(reason: "连接已断开，通话已结束，麦克风已停止聆听。请回 App 重新开始通话。",
+                    disconnected: true)
             return
         }
-        if let queued = queuedGoal {
+        if pendingConfirm == nil, let queued = queuedGoal {
             if isBackground {
                 queuedGoal = nil
                 startTask(queued)

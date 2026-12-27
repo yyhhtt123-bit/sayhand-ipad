@@ -280,6 +280,10 @@ final class ProbeModel {
     var deepSeekStatus = ""
     @ObservationIgnored var onDeepSeekTaskEnded: (@MainActor (PhoneActionRunner.Status, String?) -> Void)?
     @ObservationIgnored var onDeepSeekStatus: (@MainActor (String) -> Void)?
+    /// Fired when the control session ends while a DeepSeek call is active,
+    /// even if no agent run is in flight (between utterances).
+    @ObservationIgnored var onDeepSeekSessionEnded: (@MainActor () -> Void)?
+    @ObservationIgnored private var stopInFlight = false
 
     private func setDeepSeekStatus(_ text: String) {
         deepSeekStatus = text
@@ -323,6 +327,18 @@ final class ProbeModel {
         let runner = run.report.runner
         agentRun = nil
         onDeepSeekTaskEnded?(runner.status, runner.stopReason)
+    }
+
+    /// P0-3: session teardown must reach the call controller even when
+    /// agentRun == nil, otherwise the mic keeps listening (and uploading
+    /// ASR) on a dead control connection. Flipping the flag first makes
+    /// this idempotent and prevents recursion: the controller's endCall
+    /// clears the flag before calling stop(), so the stop() it triggers
+    /// does not notify again.
+    private func notifyDeepSeekSessionEndedIfNeeded() {
+        guard deepSeekCallActive else { return }
+        deepSeekCallActive = false
+        onDeepSeekSessionEnded?()
     }
 
     private func armRuntime(session: DeviceSession, agent: any PhoneAgent, provider: String, demo: String) {
@@ -1036,11 +1052,17 @@ final class ProbeModel {
     }
 
     func stop() async {
+        // The session-ended callback ends the call, which calls stop()
+        // again; don't run teardown twice concurrently.
+        guard !stopInFlight else { return }
+        stopInFlight = true
+        defer { stopInFlight = false }
         cellularGeneration = nil
         clearPark()
         LocalPairing.allow(false)
         agentRun?.cancel("stoppedByUser", notify: false)
         endDeepSeekRunIfNeeded()
+        notifyDeepSeekSessionEndedIfNeeded()
         stopSequence("stoppedByUser")
         disarmSelectedTap(status: "stopped")
         calculatorArmed = false
@@ -1190,6 +1212,7 @@ final class ProbeModel {
             clearPark()
             agentRun?.cancel("sessionEnded", notify: false)
             endDeepSeekRunIfNeeded()
+            notifyDeepSeekSessionEndedIfNeeded()
             stopSequence("sessionEndedBeforeCompletion")
             if selectedGate.armed { disarmSelectedTap(status: "sessionEndedBeforeTap") }
             if extendedRun && continuedWork.running { continuedWork.finish(success: false) }
@@ -1224,6 +1247,7 @@ final class ProbeModel {
         clearPark()
         agentRun?.cancel("sessionEnded", notify: false)
         endDeepSeekRunIfNeeded()
+        notifyDeepSeekSessionEndedIfNeeded()
         stopSequence("sessionEndedBeforeCompletion")
         if selectedGate.armed { disarmSelectedTap(status: "sessionEndedBeforeTap") }
         recordLifecycle(.sessionEnded)
