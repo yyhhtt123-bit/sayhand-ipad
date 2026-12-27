@@ -44,12 +44,15 @@ final class OnDeviceAgentRun {
             // the page changed meanwhile. 30 s is still generous for
             // effort-none DeepSeek steps (typically 2-6 s); the runner also
             // rejects decisions whose frame is >35 s old and requires a
-            // fresh frame (<=2.5 s) before acting. Residual risk: frame
-            // *content* change inside that window is not detected.
+            // fresh frame (<=2.5 s) before acting, and the runtime cancels
+            // the step if the frame content changed materially meanwhile
+            // (maximumFrameChange, P1). Residual risk: video/animation can
+            // false-positive that check; the user just repeats the request.
             configuration.initialDelay = 2
             configuration.decisionTimeout = 30
             configuration.maximumDecisionFrameAge = 35
             configuration.maximumFrameAge = 2.5
+            configuration.maximumFrameChange = 0.12
             configuration.frameTimeout = 20
             configuration.runTimeout = 300
             configuration.maximumDecisions = 40

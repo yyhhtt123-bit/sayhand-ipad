@@ -294,10 +294,12 @@ final class ProbeModel {
     /// backgrounded (voice utterance) or foregrounded (text fallback; the
     /// runner then begins on the background transition via sceneChanged).
     @discardableResult
-    func startDeepSeekTask(goal: String, key: String, baseURL: String, model: String) -> Bool {
+    func startDeepSeekTask(goal: String, key: String, baseURL: String, model: String,
+                           confirmedIrreversible: String? = nil) -> Bool {
         guard deepSeekCallActive, !closing, !extendedRun, agentRun == nil,
               hasSession, inputReady, !evidence.ended, let session else { return false }
-        let agent = DeepSeekAgent(key: key, goal: goal, baseURL: baseURL, model: model) { [weak self] status in
+        let agent = DeepSeekAgent(key: key, goal: goal, baseURL: baseURL, model: model,
+                                  confirmedIrreversible: confirmedIrreversible) { [weak self] status in
             await self?.setDeepSeekStatus(status)
         }
         armRuntime(session: session, agent: agent, provider: "DeepSeek", demo: "DeepSeek")

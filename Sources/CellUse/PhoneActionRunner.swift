@@ -13,6 +13,12 @@ public struct PhoneActionRunner {
         public var frameTimeout: Double = 8
         public var maximumFrameAge: Double = 2
         public var maximumDecisionFrameAge: Double = 5
+        /// Maximum tolerated mean absolute frame change (0...1) between the
+        /// observation frame and the latest frame before an input is
+        /// delivered. 1 (the default) disables the content check; valid
+        /// range is (0, 1]. Enforced by the platform adapter, which owns
+        /// the frame images.
+        public var maximumFrameChange: Double = 1.0
         public var initialDelay: Double = 3
         public var afterTapDelay: Double = 1
         public var requiredFrames = 2
@@ -21,7 +27,8 @@ public struct PhoneActionRunner {
             maximumInputs > 0 && maximumInputs <= 100 && maximumTaps > 0 && maximumTaps <= 100 && maximumDecisions > 0 && maximumDecisions <= 200 &&
             requiredFrames > 0 && requiredFrames <= 10 &&
             [runTimeout, decisionTimeout, deliveryTimeout, frameTimeout, maximumFrameAge,
-             maximumDecisionFrameAge, initialDelay, afterTapDelay].allSatisfy { $0.isFinite && $0 > 0 }
+             maximumDecisionFrameAge, initialDelay, afterTapDelay].allSatisfy { $0.isFinite && $0 > 0 } &&
+            maximumFrameChange.isFinite && maximumFrameChange > 0 && maximumFrameChange <= 1
         }
     }
     public enum Status: String, Codable, Sendable {

@@ -23,6 +23,9 @@ final class DeepSeekCallController {
     private(set) var transcript = ""
     private(set) var log: [LogEntry] = []
     private(set) var queuedGoal: String?
+    /// Structured confirmation carried with the queued goal, if any. Kept
+    /// beside the goal text, never encoded into it (P0-1).
+    private(set) var queuedConfirmedWhat: String?
     private(set) var disconnected = false
 
     /// A parked irreversible action, bound to the goal that produced it
@@ -53,6 +56,12 @@ final class DeepSeekCallController {
     /// Identifies the current call; ASR results captured under an older ID
     /// are dropped as stale even if a new call has already started.
     @ObservationIgnored private var callSessionID = UUID()
+    /// Utterance epoch (P0-2): bumped when a stop is processed and on
+    /// start/end call. ASR tasks capture it at segment receipt; results
+    /// from an older epoch are dropped, so a long utterance overtaken by a
+    /// priority “停” cannot restart a task after the stop. Segments spoken
+    /// after the stop capture the new epoch and proceed normally.
+    @ObservationIgnored private var utteranceEpoch: UInt64 = 0
     @ObservationIgnored private var currentGoal: String?
     @ObservationIgnored private var lastTaskFailed = false
     @ObservationIgnored private var keyReadFailureLogged = false
@@ -101,8 +110,10 @@ final class DeepSeekCallController {
         // the target app.
         if phase == .background, callActive, !taskRunning,
            pendingConfirm == nil, let queued = queuedGoal {
+            let confirmedWhat = queuedConfirmedWhat
             queuedGoal = nil
-            startTask(queued)
+            queuedConfirmedWhat = nil
+            startTask(queued, confirmedWhat: confirmedWhat)
         }
     }
 
@@ -126,6 +137,7 @@ final class DeepSeekCallController {
         disconnected = false
         keyReadFailureLogged = false
         callSessionID = UUID()
+        utteranceEpoch &+= 1
         let sessionID = callSessionID
         Task { @MainActor in
             defer { starting = false }
@@ -180,12 +192,14 @@ final class DeepSeekCallController {
         self.disconnected = disconnected
         model.deepSeekCallActive = false
         queuedGoal = nil
+        queuedConfirmedWhat = nil
         pendingConfirm = nil
         currentGoal = nil
         lastTaskFailed = false
         // Invalidate the call session first so any ASR result still in
         // flight is dropped as stale, then cancel every tracked task.
         callSessionID = UUID()
+        utteranceEpoch &+= 1
         idleTask?.cancel()
         idleTask = nil
         consumeTask?.cancel()
@@ -285,6 +299,7 @@ final class DeepSeekCallController {
         }
         let baseURL = settings.baseURL
         let sessionID = callSessionID
+        let epoch = utteranceEpoch
         // WAV is 24 kHz mono 16-bit, so duration follows from byte count.
         // Short segments (likely “停”) bypass the serial chain so a stop
         // command is never queued behind a long utterance's recognition.
@@ -306,12 +321,20 @@ final class DeepSeekCallController {
                 self.appendLog("已丢弃上一通通话的语音识别结果。")
                 return
             }
+            guard self.utteranceEpoch == epoch else {
+                self.appendLog("已丢弃停止前语音的识别结果。")
+                return
+            }
             do {
                 let text = try await self.asr.transcribe(
                     wav: wav, key: key, baseURL: baseURL,
                     allowRetry: duration >= 2)
                 guard self.callActive, self.callSessionID == sessionID else {
                     self.appendLog("已丢弃上一通通话的语音识别结果。")
+                    return
+                }
+                guard self.utteranceEpoch == epoch else {
+                    self.appendLog("已丢弃停止前语音的识别结果。")
                     return
                 }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -325,10 +348,10 @@ final class DeepSeekCallController {
             } catch is CancellationError {
                 // Call ended while transcribing.
             } catch let failure as DeepSeekASRClient.Failure {
-                guard self.callSessionID == sessionID else { return }
+                guard self.callSessionID == sessionID, self.utteranceEpoch == epoch else { return }
                 self.appendLog(failure.chineseMessage)
             } catch {
-                guard self.callSessionID == sessionID else { return }
+                guard self.callSessionID == sessionID, self.utteranceEpoch == epoch else { return }
                 self.appendLog("语音识别失败，请检查网络后重试。")
             }
         }
@@ -363,9 +386,13 @@ final class DeepSeekCallController {
             } else if isConfirm {
                 pendingConfirm = nil
                 appendLog("已确认，继续执行。")
+                // The goal text mentions the confirmation for the model;
+                // authorization itself travels structurally as
+                // confirmedWhat and is category-checked by the agent.
                 submitGoal(pending.goal
-                    + "\n\(DeepSeekAgent.confirmedMarkerPrefix)\(pending.what)"
-                    + "。只执行这一次已确认的操作；其他不可逆操作仍须再次确认。")
+                    + "\n用户已确认执行这一次操作：\(pending.what)"
+                    + "。只执行这一次已确认的操作；其他不可逆操作仍须再次确认。",
+                    confirmedWhat: pending.what)
                 return
             } else {
                 // A different instruction explicitly cancels the pending
@@ -407,16 +434,17 @@ final class DeepSeekCallController {
         handleUtterance(trimmed)
     }
 
-    private func submitGoal(_ goal: String) {
+    private func submitGoal(_ goal: String, confirmedWhat: String? = nil) {
         if taskRunning {
             queuedGoal = goal
+            queuedConfirmedWhat = confirmedWhat
             appendLog("当前任务执行中，新任务已排队（只保留最新一条）。")
         } else {
-            startTask(goal)
+            startTask(goal, confirmedWhat: confirmedWhat)
         }
     }
 
-    private func startTask(_ goal: String) {
+    private func startTask(_ goal: String, confirmedWhat: String? = nil) {
         guard callActive else { return }
         let key: String
         switch settings.currentKeyResult() {
@@ -433,7 +461,8 @@ final class DeepSeekCallController {
         currentGoal = goal
         lastTaskFailed = false
         if model.startDeepSeekTask(goal: goal, key: key,
-                                   baseURL: settings.baseURL, model: settings.model) {
+                                   baseURL: settings.baseURL, model: settings.model,
+                                   confirmedIrreversible: confirmedWhat) {
             taskRunning = true
             appendLog(isBackground
                 ? "开始执行：\(goal)"
@@ -445,8 +474,13 @@ final class DeepSeekCallController {
     }
 
     func stopCurrentTask(reason: String = "已停止当前任务。") {
+        // Invalidate every ASR segment received before this stop (voice
+        // keyword or the stop button): a slower long utterance must not
+        // land afterwards and restart a task (P0-2).
+        utteranceEpoch &+= 1
         let hadQueued = queuedGoal != nil
         queuedGoal = nil
+        queuedConfirmedWhat = nil
         pendingConfirm = nil
         if taskRunning {
             model.cancelDeepSeekTask()
@@ -502,7 +536,8 @@ final class DeepSeekCallController {
             notifyIfBackground(title: "任务完成", body: currentGoal ?? "任务已完成。")
         } else {
             appendLog("任务结束：\(Self.chineseReason(reason))")
-            if reason == "agentFailed" || reason == "runTimedOut" || reason == "decisionTimedOut" {
+            if reason == "agentFailed" || reason == "runTimedOut" || reason == "decisionTimedOut"
+                || reason == "screenChangedDuringDecision" {
                 notifyIfBackground(title: "任务未完成", body: Self.chineseReason(reason))
             }
         }
@@ -515,8 +550,10 @@ final class DeepSeekCallController {
         }
         if pendingConfirm == nil, let queued = queuedGoal {
             if isBackground {
+                let confirmedWhat = queuedConfirmedWhat
                 queuedGoal = nil
-                startTask(queued)
+                queuedConfirmedWhat = nil
+                startTask(queued, confirmedWhat: confirmedWhat)
             } else {
                 appendLog("排队任务已就绪，切回目标 App 后自动开始。")
             }
@@ -539,6 +576,7 @@ final class DeepSeekCallController {
         case "screenDimensionsChanged": "屏幕方向或尺寸变化（请保持竖屏）。"
         case "invalidWait", "invalidTap", "invalidSwipe", "unsupportedText": "模型给出了无效操作，已停止。"
         case "staleDecision": "决策时画面已过期，已停止。"
+        case "screenChangedDuringDecision": "画面已变化，已取消这一步，请再说一次。"
         case nil: "未知原因。"
         default: "已停止（\(reason ?? "")）。"
         }

@@ -72,7 +72,7 @@ public final class CellUseRuntime {
             decisionIndex: runner.snapshot.observations.count - 1,
             acceptedTapCount: runner.snapshot.acceptedTapCount, acceptedInputCount: runner.snapshot.acceptedInputCount)
         publish()
-        agentTask = Task { [weak self, agent] in
+        agentTask = Task { [weak self, agent, observationFrame = frame] in
             do {
                 let decision = try await agent.nextAction(for: observation)
                 guard !Task.isCancelled, let self, self.runner.active else { return }
@@ -85,22 +85,55 @@ public final class CellUseRuntime {
                         self.cancel("inputContextChanged"); return
                     }
                 }
+                // Stale-frame content guard (P1): a fresh frame is not
+                // enough if its content moved on while the agent decided.
+                // Disabled when maximumFrameChange == 1 (other demos).
+                var frameGate: FrameChangeGate?
+                if decision.action.isInput,
+                   self.runner.configuration.maximumFrameChange < 1 {
+                    let gate = FrameChangeGate(
+                        observation: observationFrame, action: decision.action,
+                        maximumChange: self.runner.configuration.maximumFrameChange)
+                    frameGate = gate
+                    guard let latest = self.latestFrame,
+                          gate.frameUnchanged(latest: latest) else {
+                        self.cancel("screenChangedDuringDecision"); return
+                    }
+                }
                 let command = self.runner.resolve(decision, now: ProcessInfo.processInfo.systemUptime)
                 self.publish()
                 if let command {
                     do {
                         try await PhoneInputDelivery.deliver(command.action, contextIsValid: {
                             guard self.runner.active, self.currentInputReady, let latest = self.latestFrame else { return false }
-                            return latest.metadata.orientation == .portrait && latest.image.width == command.imageWidth &&
+                            guard latest.metadata.orientation == .portrait && latest.image.width == command.imageWidth &&
                                 latest.image.height == command.imageHeight &&
-                                (0...self.runner.configuration.maximumFrameAge).contains(Date().timeIntervalSince(latest.metadata.receivedAt))
+                                (0...self.runner.configuration.maximumFrameAge).contains(Date().timeIntervalSince(latest.metadata.receivedAt)) else { return false }
+                            // Re-check frame content once, before the first
+                            // event is sent. Later checks run during/after
+                            // our own input, which legitimately changes
+                            // the screen (scrolling, the tap landing).
+                            if let frameGate, !frameGate.deliveryChecked {
+                                frameGate.deliveryChecked = true
+                                guard frameGate.frameUnchanged(latest: latest) else {
+                                    frameGate.deliveryFrameChanged = true
+                                    return false
+                                }
+                            }
+                            return true
                         }, send: { event in
                             try await self.session.command(Self.nativeCommand(event, width: command.imageWidth, height: command.imageHeight))
                         })
                         guard !Task.isCancelled else { return }
                         self.runner.acknowledge(command: command.id, accepted: true, now: ProcessInfo.processInfo.systemUptime)
                     } catch {
-                        self.runner.acknowledge(command: command.id, accepted: false, now: ProcessInfo.processInfo.systemUptime)
+                        if frameGate?.deliveryFrameChanged == true {
+                            // Nothing was delivered; report the real reason
+                            // instead of deliveryUncertainNoRetry.
+                            self.cancel("screenChangedDuringDecision")
+                        } else {
+                            self.runner.acknowledge(command: command.id, accepted: false, now: ProcessInfo.processInfo.systemUptime)
+                        }
                     }
                     self.publish()
                 }
@@ -144,5 +177,83 @@ public final class CellUseRuntime {
         CGImageDestinationAddImage(destination, frame.image, nil)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return data as Data
+    }
+}
+
+/// Compares the observation frame against the latest frame by a 16x16
+/// grayscale fingerprint (mean absolute difference, 0...1). For a tap only
+/// the target region is compared — a box 24% of the frame wide/high
+/// centered on the tap point, clamped to the frame — so unrelated motion
+/// elsewhere (clock, banners) does not cancel a still-valid tap; swipe and
+/// type compare the full frame. Fails closed: an un-fingerprintable frame
+/// counts as changed.
+@MainActor
+private final class FrameChangeGate {
+    private let region: CGRect?
+    private let maximumChange: Double
+    private let observationFingerprint: [UInt8]?
+    private var cachedLatest: (receivedAt: Date, fingerprint: [UInt8]?)?
+    var deliveryChecked = false
+    var deliveryFrameChanged = false
+
+    init(observation: RemoteDisplayFrame, action: PhoneAction, maximumChange: Double) {
+        self.maximumChange = maximumChange
+        if case let .tap(x, y) = action {
+            let half = 0.12
+            let minX = max(0, x - half), maxX = min(1, x + half)
+            let minY = max(0, y - half), maxY = min(1, y + half)
+            region = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        } else {
+            region = nil
+        }
+        observationFingerprint = Self.fingerprint(image: observation.image, region: region)
+    }
+
+    func frameUnchanged(latest: RemoteDisplayFrame) -> Bool {
+        guard let observationFingerprint else { return false }
+        let latestFingerprint: [UInt8]?
+        if let cachedLatest, cachedLatest.receivedAt == latest.metadata.receivedAt {
+            latestFingerprint = cachedLatest.fingerprint
+        } else {
+            latestFingerprint = Self.fingerprint(image: latest.image, region: region)
+            cachedLatest = (latest.metadata.receivedAt, latestFingerprint)
+        }
+        guard let latestFingerprint,
+              latestFingerprint.count == observationFingerprint.count else { return false }
+        let total = zip(observationFingerprint, latestFingerprint)
+            .reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+        let change = Double(total) / Double(observationFingerprint.count * 255)
+        return change <= maximumChange
+    }
+
+    private static func fingerprint(image: CGImage, region: CGRect?) -> [UInt8]? {
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let source: CGImage
+        if let region {
+            let pixelRect = CGRect(x: region.minX * bounds.width,
+                                   y: region.minY * bounds.height,
+                                   width: region.width * bounds.width,
+                                   height: region.height * bounds.height)
+                .integral.intersection(bounds)
+            guard pixelRect.width >= 1, pixelRect.height >= 1,
+                  let cropped = image.cropping(to: pixelRect) else { return nil }
+            source = cropped
+        } else {
+            source = image
+        }
+        var pixels = [UInt8](repeating: 0, count: 16 * 16)
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress,
+                  let context = CGContext(data: base, width: 16, height: 16,
+                                          bitsPerComponent: 8, bytesPerRow: 16,
+                                          space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
+                return false
+            }
+            context.interpolationQuality = .medium
+            context.draw(source, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+            return true
+        }
+        return drawn ? pixels : nil
     }
 }

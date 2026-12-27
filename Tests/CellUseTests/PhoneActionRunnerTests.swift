@@ -186,6 +186,16 @@ func deliveryFailureOrTimeoutNeverRetries(timeout: Bool) throws {
     config.requiredFrames = 0
     runner = PhoneActionRunner(configuration: config); runner.start(at: 0)
     #expect(runner.snapshot.stopReason == "invalidConfiguration")
+    for invalidChange in [0.0, -0.1, 1.1, Double.nan, Double.infinity] {
+        var changeConfig = PhoneActionRunner.Configuration()
+        changeConfig.maximumFrameChange = invalidChange
+        runner = PhoneActionRunner(configuration: changeConfig); runner.start(at: 0)
+        #expect(runner.snapshot.stopReason == "invalidConfiguration")
+    }
+    var changeConfig = PhoneActionRunner.Configuration()
+    changeConfig.maximumFrameChange = 0.12
+    runner = PhoneActionRunner(configuration: changeConfig); runner.start(at: 0)
+    #expect(runner.active)
 }
 
 @Test func staleDecisionsAndUnsupportedVersionsAreRejected() {
