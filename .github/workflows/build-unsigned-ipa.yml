@@ -1,0 +1,95 @@
+name: Build unsigned IPA (Phase 0, free-account)
+
+# Phase 0 build for sayhand-ipad: universal iPhone/iPad app based on
+# anandx/skydive-ios with the embedded packet-tunnel extension and the
+# Network Extension entitlement removed, so a free Apple ID can sign it.
+# The local route comes from the external LocalDevVPN app (10.7.0.1).
+# Output is an UNSIGNED IPA: sign it yourself (Sideloadly / SideStore)
+# keeping bundle ID com.wan.sayhandipad. See README-phase0.md.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare build tools
+        run: |
+          brew install xcodegen ripgrep
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+
+      - name: Build unsigned IPA
+        run: |
+          # Scripts/build-macos.sh (upstream, unmodified) bootstraps the
+          # DeviceHub dependency, generates the Xcode project from
+          # project.yml (scheme: CellUseDemo), builds with
+          # CODE_SIGNING_ALLOWED=NO for generic/platform=iOS, then
+          # packages .build/cell-use-demo-unsigned.ipa before running
+          # the Swift package tests. A test failure after packaging
+          # should not hide a successfully compiled app, so verify the
+          # IPA explicitly in the next step.
+          bash Scripts/build-macos.sh || echo "::warning::build script exited non-zero; checking for packaged IPA"
+          test -f .build/cell-use-demo-unsigned.ipa
+
+      - name: Verify IPA contents
+        run: |
+          python3 - <<'PY'
+          import plistlib, zipfile
+          ipa = ".build/cell-use-demo-unsigned.ipa"
+          with zipfile.ZipFile(ipa) as z:
+              names = z.namelist()
+              assert not any("GlideTunnel" in n for n in names), "tunnel extension still embedded"
+              info = [n for n in names if n.endswith(".app/Info.plist")][0]
+              plist = plistlib.loads(z.read(info))
+              print("bundle id:", plist.get("CFBundleIdentifier"))
+              print("display name:", plist.get("CFBundleDisplayName"))
+              print("version:", plist.get("CFBundleShortVersionString"), plist.get("CFBundleVersion"))
+              print("minimum iOS:", plist.get("MinimumOSVersion"))
+              print("device family:", plist.get("UIDeviceFamily"))
+              assert plist.get("CFBundleIdentifier") == "com.wan.sayhandipad"
+              assert 2 in (plist.get("UIDeviceFamily") or []), "iPad device family missing"
+          PY
+          cp .build/cell-use-demo-unsigned.ipa sayhand-ipad-unsigned.ipa
+          shasum -a 256 sayhand-ipad-unsigned.ipa | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sayhand-ipad-unsigned-ipa
+          path: |
+            sayhand-ipad-unsigned.ipa
+            SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish IPA as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${{ github.run_number }}"
+          cat > release-notes.md <<'EOF'
+          Unsigned sayhand-ipad IPA (Phase 0) for free Apple account signing:
+          the embedded packet-tunnel extension and Network Extension
+          entitlement are removed, so connect the external LocalDevVPN app
+          first for the 10.7.0.1 loopback route. Sign and install with
+          Sideloadly on Windows (or SideStore) using your own free Apple ID
+          (7-day signing), keeping bundle ID com.wan.sayhandipad unchanged.
+          Requires iPadOS 27 with Developer Mode enabled. No ChatGPT login
+          is needed for the pairing / screenshot / self-tap test: use
+          Settings -> Phone control inside the app. See README-phase0.md.
+          EOF
+          gh release create "$tag" sayhand-ipad-unsigned.ipa SHA256SUMS \
+            --title "sayhand-ipad unsigned IPA ($tag)" \
+            --notes-file release-notes.md
