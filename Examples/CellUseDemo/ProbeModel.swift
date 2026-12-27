@@ -271,11 +271,70 @@ final class ProbeModel {
         armRuntime(session: session, agent: ScriptedPhoneAgent(actions: [action, .finish]),
                    provider: "ScriptedPhoneAgent." + demo, demo: demo)
     }
+    // MARK: - DeepSeek call session
+    //
+    // A call keeps one phone session alive across many voice tasks. Unlike
+    // the demos, a finished DeepSeek task must not close the session: the
+    // next utterance starts a fresh agent run on the same session.
+    var deepSeekCallActive = false
+    var deepSeekStatus = ""
+    @ObservationIgnored var onDeepSeekTaskEnded: (@MainActor (PhoneActionRunner.Status, String?) -> Void)?
+    @ObservationIgnored var onDeepSeekStatus: (@MainActor (String) -> Void)?
+
+    private func setDeepSeekStatus(_ text: String) {
+        deepSeekStatus = text
+        onDeepSeekStatus?(text)
+    }
+
+    /// Starts a DeepSeek task on the live session. Callable while
+    /// backgrounded (voice utterance) or foregrounded (text fallback; the
+    /// runner then begins on the background transition via sceneChanged).
+    @discardableResult
+    func startDeepSeekTask(goal: String, key: String, baseURL: String, model: String) -> Bool {
+        guard deepSeekCallActive, !closing, !extendedRun, agentRun == nil,
+              hasSession, inputReady, !evidence.ended, let session else { return false }
+        let agent = DeepSeekAgent(key: key, goal: goal, baseURL: baseURL, model: model) { [weak self] status in
+            await self?.setDeepSeekStatus(status)
+        }
+        armRuntime(session: session, agent: agent, provider: "DeepSeek", demo: "DeepSeek")
+        message = "DeepSeek 任务执行中。回到本 App 或说“停”可停止。"
+        deepSeekStatus = ""
+        if backgrounded {
+            // The runner clock starts at this timestamp: never hand it the
+            // original backgrounding time, or a long call would eat the
+            // task's whole run timeout before it begins. Backdating by the
+            // 2 s initial delay lets frames flow immediately once settled.
+            let now = ProcessInfo.processInfo.systemUptime
+            agentRun?.beginBackground(at: max(backgroundStartedAt ?? now, now - 2))
+        }
+        return true
+    }
+
+    func cancelDeepSeekTask() {
+        guard agentRun?.demo == "DeepSeek" else { return }
+        agentRun?.cancel("stoppedByUser")
+    }
+
+    /// Clears a finished DeepSeek run and notifies the call controller.
+    /// Idempotent; also used on session teardown paths that cancel with
+    /// notify: false, where the runner's onEnded never fires.
+    private func endDeepSeekRunIfNeeded() {
+        guard let run = agentRun, run.demo == "DeepSeek" else { return }
+        let runner = run.report.runner
+        agentRun = nil
+        onDeepSeekTaskEnded?(runner.status, runner.stopReason)
+    }
+
     private func armRuntime(session: DeviceSession, agent: any PhoneAgent, provider: String, demo: String) {
         let generation = evidence.generation
         agentRun = OnDeviceAgentRun(runID: generation, session: session, agent: agent, providerName: provider, extended: extendedRun, demo: demo) { [weak self] in
             Task { @MainActor in
                 guard let self, self.evidence.generation == generation else { return }
+                if demo == "DeepSeek" {
+                    // Keep the session for the next utterance in this call.
+                    self.endDeepSeekRunIfNeeded()
+                    return
+                }
                 if self.extendedRun, self.continuedWork.running, let result = self.agentRun?.report.runner {
                     let completed = result.status == .completed
                     self.continuedWork.updateAgentProgress(resolvedDecisions: result.observations.filter { $0.resolvedSeconds != nil }.count, completed: completed)
@@ -981,6 +1040,7 @@ final class ProbeModel {
         clearPark()
         LocalPairing.allow(false)
         agentRun?.cancel("stoppedByUser", notify: false)
+        endDeepSeekRunIfNeeded()
         stopSequence("stoppedByUser")
         disarmSelectedTap(status: "stopped")
         calculatorArmed = false
@@ -1072,6 +1132,7 @@ final class ProbeModel {
 
     private func newRun() {
         agentRun?.cancel("replacedByNewRun", notify: false)
+        endDeepSeekRunIfNeeded()
         agentRun = nil
         evidence = ProbeEvidence()
         runStartedAt = ProcessInfo.processInfo.systemUptime
@@ -1128,6 +1189,7 @@ final class ProbeModel {
             cellularGeneration = nil
             clearPark()
             agentRun?.cancel("sessionEnded", notify: false)
+            endDeepSeekRunIfNeeded()
             stopSequence("sessionEndedBeforeCompletion")
             if selectedGate.armed { disarmSelectedTap(status: "sessionEndedBeforeTap") }
             if extendedRun && continuedWork.running { continuedWork.finish(success: false) }
@@ -1161,6 +1223,7 @@ final class ProbeModel {
         cellularGeneration = nil
         clearPark()
         agentRun?.cancel("sessionEnded", notify: false)
+        endDeepSeekRunIfNeeded()
         stopSequence("sessionEndedBeforeCompletion")
         if selectedGate.armed { disarmSelectedTap(status: "sessionEndedBeforeTap") }
         recordLifecycle(.sessionEnded)

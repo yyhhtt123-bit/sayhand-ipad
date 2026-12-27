@@ -37,6 +37,21 @@ final class OnDeviceAgentRun {
             configuration.maximumDecisionFrameAge = 10
             configuration.maximumDecisions = 4
         }
+        if demo == "DeepSeek" {
+            // Voice task on a live call session: generous decision budget
+            // for the vision model, up to 40 steps / 5 minutes per task.
+            configuration.initialDelay = 2
+            configuration.decisionTimeout = 75
+            configuration.maximumDecisionFrameAge = 80
+            configuration.maximumFrameAge = 6
+            configuration.frameTimeout = 20
+            configuration.runTimeout = 300
+            configuration.maximumDecisions = 40
+            configuration.maximumInputs = 40
+            configuration.maximumTaps = 40
+            configuration.afterTapDelay = 1.2
+            configuration.deliveryTimeout = 10
+        }
         if extended { configuration.initialDelay = 60; configuration.runTimeout = 95 }
         self.demo = demo
         runtime = CellUseRuntime(runID: runID, session: session, agent: agent, configuration: configuration)

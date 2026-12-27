@@ -23,8 +23,8 @@
   <key>UIBackgroundModes</key><array><string>audio</string><string>processing</string><string>screen-capture</string></array>
   <key>BGTaskSchedulerPermittedIdentifiers</key><array><string>$(PRODUCT_BUNDLE_IDENTIFIER).probe.*</string></array>
   <key>NSCameraUsageDescription</key><string>SkyPhone AI uses a video library for live screen sharing. Screen sharing does not use your camera. You can deny camera access.</string>
-  <key>NSMicrophoneUsageDescription</key><string>Share your voice with OpenAI during a live session.</string>
-  <key>NSLocalNetworkUsageDescription</key><string>SkyPhone uses the local network to find and pair with this iPhone so you can control it by voice.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Sayhand iPad 需要使用麦克风，把你的语音指令发送给 DeepSeek 识别，以控制这台 iPad。通话期间麦克风会持续聆听，结束通话后立即停止。</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Sayhand iPad 需要使用本地网络与这台 iPad 配对，以便用语音控制它。</string>
   <key>NSBonjourServices</key><array>
     <string>_remotepairing-pairable-host._tcp</string>
     <string>_remotepairing._tcp</string>
