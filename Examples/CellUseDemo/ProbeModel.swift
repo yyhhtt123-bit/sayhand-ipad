@@ -297,11 +297,13 @@ final class ProbeModel {
     func startDeepSeekTask(goal: String, key: String, baseURL: String, model: String,
                            provider: BrainProviderKind = .deepseek,
                            reasoningEffort: String? = nil,
+                           doubleSend: Bool? = nil,
                            confirmedIrreversible: String? = nil) -> Bool {
         guard deepSeekCallActive, !closing, !extendedRun, agentRun == nil,
               hasSession, inputReady, !evidence.ended, let session else { return false }
         let agent = DeepSeekAgent(key: key, goal: goal, baseURL: baseURL, model: model,
                                   provider: provider, reasoningEffort: reasoningEffort,
+                                  doubleSend: doubleSend,
                                   confirmedIrreversible: confirmedIrreversible) { [weak self] status in
             await self?.setDeepSeekStatus(status)
         }

@@ -500,6 +500,7 @@ final class DeepSeekCallController {
                                    model: settings.config.model,
                                    provider: settings.provider,
                                    reasoningEffort: settings.config.reasoningEffort,
+                                   doubleSend: settings.doubleSend,
                                    confirmedIrreversible: confirmedWhat) {
             taskRunning = true
             appendLog(isBackground
@@ -851,6 +852,7 @@ private struct DeepSeekSettingsView: View {
     @State private var baseInput = ""
     @State private var effortInput = "none"
     @State private var asrKeyInput = ""
+    @State private var doubleSendInput = true
     @State private var errorText = ""
     @State private var showSetup = false
     @State private var confirmClearKey = false
@@ -881,6 +883,8 @@ private struct DeepSeekSettingsView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                    Toggle("双发竞速（同请求发两次取先回的，费用翻倍）",
+                           isOn: $doubleSendInput)
                     Picker("思考强度", selection: $effortInput) {
                         Text("关（最快）").tag("none")
                         Text("低").tag("low")
@@ -946,6 +950,7 @@ private struct DeepSeekSettingsView: View {
             }
             .onAppear {
                 providerInput = settings.provider
+                doubleSendInput = settings.doubleSend
                 loadConfig(settings.provider)
             }
         }
@@ -963,7 +968,7 @@ private struct DeepSeekSettingsView: View {
         do {
             try settings.save(provider: providerInput, key: keyInput, model: modelInput,
                               baseURL: baseInput, reasoningEffort: effortInput,
-                              asrKey: asrKeyInput)
+                              asrKey: asrKeyInput, doubleSend: doubleSendInput)
             keyInput = ""
             asrKeyInput = ""
             errorText = ""

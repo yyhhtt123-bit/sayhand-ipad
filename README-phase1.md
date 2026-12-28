@@ -45,3 +45,10 @@
    和点击是否准确；和 DeepSeek 大脑同任务对比速度/准确率。
 3. 若日志报 HTTP 401/403 并带服务商信息，说明 KEY RUO 仍拒 iPad
    客户端，截图日志反馈；切回 DeepSeek 大脑即可继续用。
+
+## 致谢 / Attribution
+
+双发竞速、放大复看等技巧借鉴 SayHand 0.2（Lenfaa/SayHand，MIT License），
+按 iPad 截图循环适配。控制层骨架来自 anandx/skydive-ios。
+「说话时预备第一步」需要流式 ASR 部分结果，当前 VAD 整句识别做不到，
+列为下一阶段。

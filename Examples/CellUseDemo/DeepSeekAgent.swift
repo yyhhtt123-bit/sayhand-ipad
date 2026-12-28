@@ -80,6 +80,10 @@ actor DeepSeekAgent: PhoneAgent {
     private let model: String
     private let provider: BrainProviderKind
     private let reasoningEffort: String
+    /// SayHand 0.2 technique (Lenfaa/SayHand, MIT): send the vision
+    /// request twice concurrently, first valid step wins. Costs double
+    /// per step; default on for cheap DeepSeek, off for KEY RUO.
+    private let doubleSend: Bool
     private let update: @Sendable (String) async -> Void
     private var history = [String]()
     /// The exact action description the user confirmed, passed structurally
@@ -155,6 +159,7 @@ actor DeepSeekAgent: PhoneAgent {
     init(key: String, goal: String, baseURL: String, model: String,
          provider: BrainProviderKind = .deepseek,
          reasoningEffort: String? = nil,
+         doubleSend: Bool? = nil,
          confirmedIrreversible: String? = nil,
          update: @escaping @Sendable (String) async -> Void) {
         self.key = key
@@ -163,6 +168,7 @@ actor DeepSeekAgent: PhoneAgent {
         self.model = model
         self.provider = provider
         self.reasoningEffort = reasoningEffort ?? provider.defaultReasoningEffort
+        self.doubleSend = doubleSend ?? (provider == .deepseek)
         self.confirmedIrreversible = confirmedIrreversible
         self.update = update
     }
@@ -229,7 +235,7 @@ actor DeepSeekAgent: PhoneAgent {
             prepMs = Int(Date().timeIntervalSince(stepStartedAt ?? Date()) * 1000)
             let modelStartedAt = Date()
             let body = try requestBody(image: image)
-            var (data, status) = try await post(url: primaryURL, body: body)
+            var (data, status) = try await postRacing(url: primaryURL, body: body)
             try Task.checkCancellation()
             if let fallbackURL, [400, 404, 405, 410, 422, 501].contains(status) {
                 (data, status) = try await post(url: fallbackURL, body: body)
@@ -240,7 +246,8 @@ actor DeepSeekAgent: PhoneAgent {
                 throw Failure.http(status, BrainRequest.errorMessage(data))
             }
             let step = try Self.parseStep(data)
-            return try await resolve(step, image: image, observation: observation)
+            return try await resolve(step, image: image, observation: observation,
+                                     primaryURL: primaryURL)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -325,6 +332,73 @@ actor DeepSeekAgent: PhoneAgent {
         return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
 
+    /// Double-send race: two identical requests, first 200 with a
+    /// parseable step wins, loser cancelled. If neither is valid,
+    /// returns the last completed response for normal error handling.
+    private func postRacing(url: URL, body: Data) async throws -> (Data, Int) {
+        guard doubleSend else { return try await post(url: url, body: body) }
+        return try await withThrowingTaskGroup(of: (Data, Int).self) { group in
+            for _ in 0..<2 {
+                group.addTask { try await self.post(url: url, body: body) }
+            }
+            var last: (Data, Int)?
+            var lastError: Error?
+            while let result = await group.nextResult() {
+                switch result {
+                case .success(let response):
+                    if response.1 == 200, BrainRequest.parseStep(response.0) != nil {
+                        group.cancelAll()
+                        return response
+                    }
+                    last = response
+                case .failure(let error):
+                    if error is CancellationError { throw error }
+                    lastError = error
+                }
+            }
+            if let last { return last }
+            throw lastError ?? Failure.invalidResponse
+        }
+    }
+
+    /// Zoom crop around a narrow target (25% of screen each way),
+    /// re-ask the model for the exact center inside the crop, map back
+    /// to full-screen fractions. Nil on any failure (keep first tap).
+    private func zoomRefine(target: String, x: Double, y: Double,
+                            observation: PhoneObservation,
+                            primaryURL: URL) async -> (x: Double, y: Double)? {
+        guard let source = UIImage(data: observation.screenshotPNG)?.cgImage else { return nil }
+        let fullW = Double(source.width), fullH = Double(source.height)
+        let cropW = fullW * 0.5, cropH = fullH * 0.5
+        let originX = min(max(x * fullW - cropW / 2, 0), fullW - cropW)
+        let originY = min(max(y * fullH - cropH / 2, 0), fullH - cropH)
+        guard let cropped = source.cropping(to: CGRect(x: originX, y: originY,
+                                                       width: cropW, height: cropH)),
+              let jpeg = UIImage(cgImage: cropped).jpegData(compressionQuality: 0.8)
+        else { return nil }
+        let zoomImage = PreparedImage(jpeg: jpeg, width: Int(cropW), height: Int(cropH))
+        let taskText = """
+        这是屏幕局部放大图（原图裁剪区域）。请在图中精确找到「\(target)」的中心，\
+        只输出一个 tap step，坐标为本放大图的整数像素。找不到就输出 wait 1 秒。
+        """
+        guard let body = try? BrainRequest.body(
+                provider: provider, model: model, reasoningEffort: reasoningEffort,
+                instructions: Self.instructions, taskText: taskText,
+                imageJPEG: zoomImage.jpeg, imageWidth: zoomImage.width,
+                imageHeight: zoomImage.height),
+              let (data, status) = try? await post(url: primaryURL, body: body),
+              status == 200,
+              let step = BrainRequest.parseStep(data),
+              step["do"] as? String == "tap",
+              let zx = (step["x"] as? NSNumber)?.doubleValue,
+              let zy = (step["y"] as? NSNumber)?.doubleValue
+        else { return nil }
+        let refinedX = (originX + min(max(zx, 0), cropW)) / fullW
+        let refinedY = (originY + min(max(zy, 0), cropH)) / fullH
+        await update("放大复看「\(target)」后修正点击位置")
+        return (refinedX, refinedY)
+    }
+
     // MARK: - Response
 
     private static func parseStep(_ data: Data) throws -> [String: Any] {
@@ -359,7 +433,8 @@ actor DeepSeekAgent: PhoneAgent {
     }
 
     private func resolve(_ step: [String: Any], image: PreparedImage,
-                         observation: PhoneObservation) async throws -> PhoneDecision {
+                         observation: PhoneObservation,
+                         primaryURL: URL) async throws -> PhoneDecision {
         func normalizedX(_ value: Any?) -> Double? {
             guard let number = (value as? NSNumber)?.doubleValue, number.isFinite else { return nil }
             let clamped = min(max(number, 0), Double(image.width - 1))
@@ -378,13 +453,22 @@ actor DeepSeekAgent: PhoneAgent {
                 throw Failure.invalidResponse
             }
             let target = (step["target"] as? String) ?? "目标"
+            // SayHand 0.2 look-twice (MIT): narrow targets get a zoomed
+            // crop re-check before tapping; failure keeps first answer.
+            var tapX = x, tapY = y
+            if (step["small"] as? Bool) == true,
+               let refined = await zoomRefine(target: target, x: x, y: y,
+                                              observation: observation,
+                                              primaryURL: primaryURL) {
+                tapX = refined.x; tapY = refined.y
+            }
             if let blocked = await irreversibleBlock(target: target, verb: "点击",
                                                      observation: observation) {
                 return blocked
             }
-            action = .tap(x: x, y: y)
+            action = .tap(x: tapX, y: tapY)
             status = "点击「\(target)」"
-            history.append("tap \(target) (\(Int(x * Double(image.width))),\(Int(y * Double(image.height))))")
+            history.append("tap \(target) (\(Int(tapX * Double(image.width))),\(Int(tapY * Double(image.height))))")
         case "swipe":
             guard let fromX = normalizedX(step["from_x"]), let fromY = normalizedY(step["from_y"]),
                   var toX = normalizedX(step["to_x"]), var toY = normalizedY(step["to_y"]) else {

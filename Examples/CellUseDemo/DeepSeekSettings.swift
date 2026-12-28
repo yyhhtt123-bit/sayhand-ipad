@@ -116,6 +116,10 @@ final class DeepSeekSettings {
     private(set) var configs: [BrainProviderKind: Config]
     private(set) var hasKeys: [BrainProviderKind: Bool]
     private(set) var hasASRKey: Bool
+    /// Double-send race toggle; nil = provider default (on DeepSeek,
+    /// off KEY RUO/custom). Stored once user flips it.
+    private(set) var doubleSendOverride: Bool?
+    var doubleSend: Bool { doubleSendOverride ?? (provider == .deepseek) }
 
     private static func vault(for provider: BrainProviderKind) -> DeepSeekKeyVault {
         // DeepSeek keeps the legacy account so saved keys survive.
@@ -148,6 +152,7 @@ final class DeepSeekSettings {
         configs = loadedConfigs
         hasKeys = loadedKeys
         hasASRKey = Self.asrVault.read() != nil
+        doubleSendOverride = defaults.object(forKey: "brain.doubleSend") as? Bool
     }
 
     var config: Config { configs[provider] ?? Config(model: provider.defaultModel,
@@ -173,7 +178,8 @@ final class DeepSeekSettings {
     /// Empty key fields mean "keep the saved key" so the settings sheet
     /// never displays existing secrets.
     func save(provider newProvider: BrainProviderKind, key: String, model: String,
-              baseURL: String, reasoningEffort: String, asrKey: String) throws {
+              baseURL: String, reasoningEffort: String, asrKey: String,
+              doubleSend: Bool? = nil) throws {
         let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveBase = trimmedBase.isEmpty ? newProvider.defaultBaseURL : trimmedBase
         guard BrainEndpoints.normalizedBase(effectiveBase) != nil else {
@@ -196,6 +202,10 @@ final class DeepSeekSettings {
             reasoningEffort: reasoningEffort.isEmpty
                 ? newProvider.defaultReasoningEffort : reasoningEffort)
         provider = newProvider
+        if let doubleSend {
+            doubleSendOverride = doubleSend
+            UserDefaults.standard.set(doubleSend, forKey: "brain.doubleSend")
+        }
         let defaults = UserDefaults.standard
         defaults.set(provider.rawValue, forKey: "brain.provider")
         for (kind, cfg) in configs {
