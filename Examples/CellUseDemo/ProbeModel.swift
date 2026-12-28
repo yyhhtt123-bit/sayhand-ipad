@@ -331,9 +331,9 @@ final class ProbeModel {
             catch { return false }
         }
         let launcher = PairedLauncher()
-        let (opened, _) = await launcher.openApp(.installedApp(appName!.lowercased())) {
+        let (opened, _) = (try? await launcher.openApp(.installedApp(appName!.lowercased())) {
             self.deepSeekCallActive
-        }
+        }) ?? (false, GlideReport.LinkPath.launchRejected)
         return opened
     }
 
