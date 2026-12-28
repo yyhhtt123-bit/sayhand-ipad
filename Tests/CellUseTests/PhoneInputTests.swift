@@ -151,3 +151,49 @@ private func inputReadyRunner() -> (PhoneActionRunner, PhoneFrame) {
         sleep: { _ in Issue.record("Extra wait after key release") })
     #expect(events == "Mississippi 11!!".map { .character($0) })
 }
+
+@Test func pasteTextValidationMatchesLiveTextLimits() {
+    // Chinese, mixed, long ASCII and emoji all paste; typeText keeps its
+    // ASCII limit so the Glide needsPaste routing is unchanged.
+    for text in ["你好世界", "搜索某某", "Hello 世界！", String(repeating: "a", count: 100),
+                 String(repeating: "汉", count: 1365), "你好🙂"] {
+        #expect(PhoneAction.pasteText(text).inputValidationError == nil)
+        #expect(PhoneAction.pasteText(text).isInput)
+        #expect(PhoneAction.pasteText(text).kind == "pasteText")
+    }
+    #expect(PhoneAction.typeText("你好世界").inputValidationError == "unsupportedText")
+    // Empty, over 4096 UTF-8 bytes (1366 Han chars = 4098 bytes), and
+    // control / line / paragraph separators are rejected whole.
+    for text in ["", String(repeating: "a", count: 4097),
+                 String(repeating: "汉", count: 1366),
+                 "你好\n世界", "你好\t世界", "你好\u{2028}世界", "你好\u{2029}世界",
+                 "你好\u{0007}世界"] {
+        #expect(PhoneAction.pasteText(text).inputValidationError == "unsupportedText")
+    }
+}
+
+@Test @MainActor func pasteTextDeliversOneEventAndRejectsInvalidWhole() async throws {
+    var events: [PhoneInputEvent] = []
+    try await PhoneInputDelivery.deliver(.pasteText("你好世界"), contextIsValid: { true },
+        send: { events.append($0) },
+        sleep: { _ in Issue.record("Paste must not pace per character") })
+    #expect(events == [.pasteText("你好世界")])
+    // Invalid text sends nothing at all (preflight before side effects).
+    events = []
+    do {
+        try await PhoneInputDelivery.deliver(.pasteText("你好\n世界"), contextIsValid: { true },
+            send: { events.append($0) }, sleep: { _ in })
+        Issue.record("Unsupported paste text accepted")
+    } catch {}
+    #expect(events.isEmpty)
+    // A failed paste releases input and is never replayed.
+    events = []
+    enum Interrupted: Error { case clipboardUnavailable }
+    do {
+        try await PhoneInputDelivery.deliver(.pasteText("你好世界"), contextIsValid: { true },
+            send: { events.append($0); throw Interrupted.clipboardUnavailable },
+            sleep: { _ in })
+        Issue.record("Failed paste must throw")
+    } catch {}
+    #expect(events == [.pasteText("你好世界"), .releaseAll])
+}

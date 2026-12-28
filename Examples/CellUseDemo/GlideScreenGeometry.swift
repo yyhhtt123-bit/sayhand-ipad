@@ -31,6 +31,10 @@ struct GlideScreenGeometry: Equatable {
             // Intercepted by CellUseRuntime's onOpenApp hook; never a
             // native device command.
             throw PhoneInputDelivery.Failure.invalidAction
+        case .pasteText:
+            // Intercepted by CellUseRuntime's onPasteText hook (clipboard
+            // staging + Command-V); never a native device command.
+            throw PhoneInputDelivery.Failure.invalidAction
         case .releaseAll:
             return .releaseAllInput
         }

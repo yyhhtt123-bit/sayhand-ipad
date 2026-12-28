@@ -6,6 +6,11 @@ public enum PhoneAction: Codable, Sendable, Equatable {
     case swipe(fromX: Double, fromY: Double, toX: Double, toY: Double, duration: Double)
     /// Printable US-ASCII only, 1...32 characters. No implicit Return.
     case typeText(String)
+    /// Unicode text (e.g. Chinese) or long text, delivered by staging it
+    /// on the system clipboard and pasting with Command-V. Same limits as
+    /// the live keyboard's LiveText: 1...4096 UTF-8 bytes, no control or
+    /// line/paragraph separator scalars. No implicit Return.
+    case pasteText(String)
     /// Native Home button press (go to Home Screen in one step).
     case home
     /// Launch/foreground an installed app by display name via the
@@ -18,10 +23,10 @@ public enum PhoneAction: Codable, Sendable, Equatable {
 
 extension PhoneAction {
     public var isInput: Bool {
-        switch self { case .tap, .swipe, .typeText, .home, .openApp: true; case .wait, .finish: false }
+        switch self { case .tap, .swipe, .typeText, .pasteText, .home, .openApp: true; case .wait, .finish: false }
     }
     public var kind: String {
-        switch self { case .tap: "tap"; case .swipe: "swipe"; case .typeText: "typeText"; case .home: "home"; case .openApp: "openApp"; case .wait: "wait"; case .finish: "finish" }
+        switch self { case .tap: "tap"; case .swipe: "swipe"; case .typeText: "typeText"; case .pasteText: "pasteText"; case .home: "home"; case .openApp: "openApp"; case .wait: "wait"; case .finish: "finish" }
     }
     public var inputValidationError: String? {
         func point(_ x: Double, _ y: Double) -> Bool { x.isFinite && y.isFinite && (0..<1).contains(x) && (0..<1).contains(y) }
@@ -31,6 +36,14 @@ extension PhoneAction {
             return point(x, y) && point(endX, endY) && (x != endX || y != endY) && duration.isFinite && (0.2...1).contains(duration) ? nil : "invalidSwipe"
         case let .typeText(text):
             return (1...32).contains(text.utf8.count) && text.utf8.allSatisfy { (32...126).contains($0) } ? nil : "unsupportedText"
+        case let .pasteText(text):
+            // Keep in sync with LiveText.accepts (GlideCommands.swift),
+            // which gates the clipboard staging this action relies on.
+            return (1...4096).contains(text.utf8.count)
+                && !text.unicodeScalars.contains { $0.properties.generalCategory == .control
+                    || $0.properties.generalCategory == .lineSeparator
+                    || $0.properties.generalCategory == .paragraphSeparator }
+                ? nil : "unsupportedText"
         case .home: return nil
         case let .openApp(name):
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)

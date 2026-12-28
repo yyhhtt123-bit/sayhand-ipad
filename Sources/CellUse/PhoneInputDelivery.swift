@@ -5,6 +5,9 @@ public enum PhoneInputEvent: Sendable, Equatable {
     case tap(x: Double, y: Double)
     case touch(x: Double, y: Double, phase: Phase)
     case character(Character)
+    /// Stage on the clipboard and paste (Command-V); intercepted by the
+    /// platform adapter, never a per-character key event.
+    case pasteText(String)
     case home
     case openApp(name: String)
     case releaseAll
@@ -65,6 +68,11 @@ public enum PhoneInputEvent: Sendable, Equatable {
                     try await send(.character(character))
                     if !acknowledgesKeyRelease { try await sleep(0.020) }
                 }
+            case let .pasteText(text):
+                // One event for the whole string; the adapter stages the
+                // clipboard and sends Command-V. Validation already ran
+                // at the top of deliver(), before any side effect.
+                try await send(.pasteText(text))
             case .home: try await send(.home)
             case let .openApp(name): try await send(.openApp(name: name))
             case .wait, .finish: throw Failure.invalidAction

@@ -238,7 +238,7 @@ final class VoiceSegmenter: @unchecked Sendable {
             speechSeconds = 0
             silenceSeconds = 0
             peakRMS = rms
-        } else if silenceSeconds >= 1.1 {
+        } else if silenceSeconds >= 0.75 {
             // Minimum segment 0.4 s overall, but only 0.15 s of actual
             // speech so a short command like “停” is not discarded while
             // clicks (two loud buffers, then silence) still are. A clearly

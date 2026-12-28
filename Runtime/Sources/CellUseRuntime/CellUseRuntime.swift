@@ -17,6 +17,10 @@ public final class CellUseRuntime {
     /// App-launch hook supplied by the app target (paired app service).
     /// Receives the display name; throws when the app cannot be opened.
     public var onOpenApp: ((String) async throws -> Void)?
+    /// Clipboard-paste hook supplied by the app target (stage text on the
+    /// system clipboard, then Command-V). Receives the full text; throws
+    /// when the paste cannot be delivered.
+    public var onPasteText: ((String) async throws -> Void)?
     private var runner: PhoneActionRunner
     private let agent: any PhoneAgent
     private let session: DeviceSession
@@ -26,6 +30,7 @@ public final class CellUseRuntime {
     private var latestFrame: RemoteDisplayFrame?
     private var currentInputReady = false
     private var launchFailed = false
+    private var pasteFailed = false
     public var runID: UUID { snapshot.runID }
     public var active: Bool { runner.active || snapshot.status == .idle }
 
@@ -132,6 +137,13 @@ public final class CellUseRuntime {
                                 }
                                 do { try await onOpenApp(name) }
                                 catch { self.launchFailed = true; throw error }
+                            } else if case let .pasteText(text) = event {
+                                guard let onPasteText = self.onPasteText else {
+                                    self.pasteFailed = true
+                                    throw PhoneInputDelivery.Failure.invalidAction
+                                }
+                                do { try await onPasteText(text) }
+                                catch { self.pasteFailed = true; throw error }
                             } else {
                                 try await self.session.command(Self.nativeCommand(event, width: command.imageWidth, height: command.imageHeight))
                             }
@@ -142,6 +154,11 @@ public final class CellUseRuntime {
                         if self.launchFailed {
                             self.launchFailed = false
                             self.cancel("appLaunchFailed")
+                        } else if self.pasteFailed {
+                            // Stop with a readable reason instead of
+                            // retrying the paste or looping on it.
+                            self.pasteFailed = false
+                            self.cancel("pasteTextFailed")
                         } else if frameGate?.deliveryFrameChanged == true {
                             // Nothing was delivered; report the real reason
                             // instead of deliveryUncertainNoRetry.
@@ -174,6 +191,7 @@ public final class CellUseRuntime {
         case let .character(character): return .keyTap(.character(character), modifiers: [])
         case .home: return .buttonTap(.home)
         case .openApp: return .releaseAllInput // intercepted before nativeCommand
+        case .pasteText: return .releaseAllInput // intercepted before nativeCommand
         case .releaseAll: return .releaseAllInput
         }
     }

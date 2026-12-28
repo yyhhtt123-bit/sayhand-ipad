@@ -10,7 +10,7 @@ final class OnDeviceAgentRun {
     struct Report: Encodable {
         let provider: String
         let apiVersion = 1
-        let capabilities = ["tap", "swipe", "typeText", "home", "openApp", "wait", "finish"]
+        let capabilities = ["tap", "swipe", "typeText", "pasteText", "home", "openApp", "wait", "finish"]
         var userConfirmedControlResult = false
         let executionMode: String
         let minimumBackgroundSeconds: Double
@@ -48,7 +48,7 @@ final class OnDeviceAgentRun {
             // the step if the frame content changed materially meanwhile
             // (maximumFrameChange, P1). Residual risk: video/animation can
             // false-positive that check; the user just repeats the request.
-            configuration.initialDelay = 1
+            configuration.initialDelay = 0.4
             configuration.decisionTimeout = 30
             configuration.maximumDecisionFrameAge = 35
             configuration.maximumFrameAge = 2.5
@@ -58,7 +58,7 @@ final class OnDeviceAgentRun {
             configuration.maximumDecisions = 40
             configuration.maximumInputs = 40
             configuration.maximumTaps = 40
-            configuration.afterTapDelay = 0.8
+            configuration.afterTapDelay = 0.45
             configuration.deliveryTimeout = 10
         }
         if extended { configuration.initialDelay = 60; configuration.runTimeout = 95 }
@@ -86,6 +86,20 @@ final class OnDeviceAgentRun {
                 self?.runtime.active ?? false
             }
             guard opened else { throw GlideError("App launch failed: \(name)") }
+        }
+        // Chinese/long text via the clipboard: stage the text, then
+        // Command-V into the focused field (same channel as GlideLive).
+        // The session is captured directly; the runtime already retains
+        // it for the whole run, so this adds no cycle.
+        runtime.onPasteText = { [weak self] text in
+            try await PairedLauncher.withStagedText(text) {
+                guard self?.runtime.active ?? false else {
+                    throw GlideError("Paste cancelled.")
+                }
+                try await KeyRelease.send {
+                    try await session.command(.keyTap(.character("v"), modifiers: [.command]))
+                }
+            }
         }
     }
     func beginBackground(at time: Double) { runtime.start(at: time) }

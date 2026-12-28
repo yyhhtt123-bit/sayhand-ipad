@@ -326,6 +326,7 @@ final class DeepSeekCallController {
                 return
             }
             do {
+                let asrStartedAt = Date()
                 let text = try await self.asr.transcribe(
                     wav: wav, key: key, baseURL: baseURL,
                     allowRetry: duration >= 2)
@@ -342,7 +343,8 @@ final class DeepSeekCallController {
                     self.appendLog("没听清，请再说一次。")
                 } else {
                     self.transcript = trimmed
-                    self.appendLog("你说：\(trimmed)")
+                    let asrMs = Int(Date().timeIntervalSince(asrStartedAt) * 1000)
+                    self.appendLog("你说：\(trimmed)（识别 \(asrMs)ms）")
                     self.handleUtterance(trimmed)
                 }
             } catch is CancellationError {
@@ -537,7 +539,7 @@ final class DeepSeekCallController {
         } else {
             appendLog("任务结束：\(Self.chineseReason(reason))")
             if reason == "agentFailed" || reason == "runTimedOut" || reason == "decisionTimedOut"
-                || reason == "screenChangedDuringDecision" {
+                || reason == "screenChangedDuringDecision" || reason == "pasteTextFailed" {
                 notifyIfBackground(title: "任务未完成", body: Self.chineseReason(reason))
             }
         }
@@ -578,6 +580,7 @@ final class DeepSeekCallController {
         case "staleDecision": "决策时画面已过期，已停止。"
         case "screenChangedDuringDecision": "画面已变化，已取消这一步，请再说一次。"
         case "appLaunchFailed": "没能打开这个 App（可能没安装或名称对不上），已停止。请确认 App 名称再说一次。"
+        case "pasteTextFailed": "粘贴文字失败（剪贴板不可用或输入框未聚焦），已停止。请先点进输入框再说一次。"
         case "invalidAppName": "App 名称无效，已停止。"
         case nil: "未知原因。"
         default: "已停止（\(reason ?? "")）。"
