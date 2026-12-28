@@ -68,6 +68,12 @@ final class DeepSeekCallController {
     @ObservationIgnored private var isBackground = false
     @ObservationIgnored private var wired = false
 
+    var isLandscape: Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.interfaceOrientation.isLandscape ?? false
+    }
+
     var statusText: String {
         if starting { return "连接中" }
         if !callActive { return disconnected ? "连接已断开" : "未连接" }
@@ -437,6 +443,28 @@ final class DeepSeekCallController {
     }
 
     private func submitGoal(_ goal: String, confirmedWhat: String? = nil) {
+        // Native commands (返回桌面 / 打开X) run immediately, even in
+        // this app and in landscape, and supersede any stuck task.
+        if DeepSeekAgent.isHomeGoal(goal) || DeepSeekAgent.openAppGoalName(goal) != nil {
+            if taskRunning {
+                model.cancelDeepSeekTask()
+                taskRunning = false
+                appendLog("已停止当前任务，优先执行：\(goal)")
+            }
+            queuedGoal = nil
+            queuedConfirmedWhat = nil
+            appendLog("立即执行：\(goal)")
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let result = await self.model.performNativeDeepSeekCommand(goal: goal)
+                if result == true {
+                    self.appendLog("已执行：\(goal)。继续说话可下达下一个任务。")
+                } else {
+                    self.appendLog("没能执行：\(goal)（连接未就绪或 App 名称对不上）。请确认 LocalDevVPN 已开启、App 名称无误后重试。")
+                }
+            }
+            return
+        }
         if taskRunning {
             queuedGoal = goal
             queuedConfirmedWhat = confirmedWhat
@@ -702,6 +730,11 @@ struct DeepSeekHome: View {
                 Text("排队中：\(queued)")
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .foregroundStyle(.secondary)
+            }
+            if controller.isLandscape {
+                Text("当前是横屏：普通任务需要竖屏，请旋转 iPad；“返回桌面/打开 App”不受影响。")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(.orange)
             }
             if let what = controller.pendingConfirmWhat {
                 Text("等待确认：\(what)")

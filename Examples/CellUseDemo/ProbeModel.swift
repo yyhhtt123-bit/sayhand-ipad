@@ -316,6 +316,27 @@ final class ProbeModel {
         return true
     }
 
+    /// Deterministic native commands (home / open app) execute immediately
+    /// on the live session, foreground or background, landscape or
+    /// portrait: they need no frames and no model. Returns nil when the
+    /// goal is not a native command, true/false for success/failure.
+    func performNativeDeepSeekCommand(goal: String) async -> Bool? {
+        let isHome = DeepSeekAgent.isHomeGoal(goal)
+        let appName = DeepSeekAgent.openAppGoalName(goal)
+        guard isHome || appName != nil else { return nil }
+        guard deepSeekCallActive, !closing, hasSession, inputReady,
+              !evidence.ended, let session else { return false }
+        if isHome {
+            do { try await session.command(.buttonTap(.home)); return true }
+            catch { return false }
+        }
+        let launcher = PairedLauncher()
+        let (opened, _) = await launcher.openApp(.installedApp(appName!.lowercased())) {
+            self.deepSeekCallActive
+        }
+        return opened
+    }
+
     func cancelDeepSeekTask() {
         guard agentRun?.demo == "DeepSeek" else { return }
         agentRun?.cancel("stoppedByUser")
