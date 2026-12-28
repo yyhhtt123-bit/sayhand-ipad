@@ -295,14 +295,17 @@ final class ProbeModel {
     /// runner then begins on the background transition via sceneChanged).
     @discardableResult
     func startDeepSeekTask(goal: String, key: String, baseURL: String, model: String,
+                           provider: BrainProviderKind = .deepseek,
+                           reasoningEffort: String? = nil,
                            confirmedIrreversible: String? = nil) -> Bool {
         guard deepSeekCallActive, !closing, !extendedRun, agentRun == nil,
               hasSession, inputReady, !evidence.ended, let session else { return false }
         let agent = DeepSeekAgent(key: key, goal: goal, baseURL: baseURL, model: model,
+                                  provider: provider, reasoningEffort: reasoningEffort,
                                   confirmedIrreversible: confirmedIrreversible) { [weak self] status in
             await self?.setDeepSeekStatus(status)
         }
-        armRuntime(session: session, agent: agent, provider: "DeepSeek", demo: "DeepSeek")
+        armRuntime(session: session, agent: agent, provider: provider.displayName, demo: "DeepSeek")
         message = "DeepSeek 任务执行中。回到本 App 或说“停”可停止。"
         deepSeekStatus = ""
         if backgrounded {

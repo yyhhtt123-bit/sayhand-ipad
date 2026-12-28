@@ -78,6 +78,8 @@ actor DeepSeekAgent: PhoneAgent {
     private let goal: String
     private let baseURL: String
     private let model: String
+    private let provider: BrainProviderKind
+    private let reasoningEffort: String
     private let update: @Sendable (String) async -> Void
     private var history = [String]()
     /// The exact action description the user confirmed, passed structurally
@@ -151,12 +153,16 @@ actor DeepSeekAgent: PhoneAgent {
     }
 
     init(key: String, goal: String, baseURL: String, model: String,
+         provider: BrainProviderKind = .deepseek,
+         reasoningEffort: String? = nil,
          confirmedIrreversible: String? = nil,
          update: @escaping @Sendable (String) async -> Void) {
         self.key = key
         self.goal = goal
         self.baseURL = baseURL
         self.model = model
+        self.provider = provider
+        self.reasoningEffort = reasoningEffort ?? provider.defaultReasoningEffort
         self.confirmedIrreversible = confirmedIrreversible
         self.update = update
     }
@@ -164,7 +170,7 @@ actor DeepSeekAgent: PhoneAgent {
     enum Failure: Error {
         case invalidBaseURL
         case screenshot
-        case http(Int)
+        case http(Int, String?)
         case invalidResponse
     }
 
@@ -211,30 +217,34 @@ actor DeepSeekAgent: PhoneAgent {
         stepStartedAt = Date()
         do {
             try Task.checkCancellation()
-            guard let betaURL = DeepSeekEndpoints.betaResponsesURL(baseURL: baseURL),
-                  let fallbackURL = DeepSeekEndpoints.responsesURL(baseURL: baseURL) else {
+            guard let primaryURL = BrainEndpoints.responsesURL(
+                    provider: provider, baseURL: baseURL) else {
                 throw Failure.invalidBaseURL
             }
+            let fallbackURL = BrainEndpoints.fallbackResponsesURL(
+                provider: provider, baseURL: baseURL)
             guard let image = Self.prepareImage(png: observation.screenshotPNG) else {
                 throw Failure.screenshot
             }
             prepMs = Int(Date().timeIntervalSince(stepStartedAt ?? Date()) * 1000)
             let modelStartedAt = Date()
             let body = try requestBody(image: image)
-            var (data, status) = try await post(url: betaURL, body: body)
+            var (data, status) = try await post(url: primaryURL, body: body)
             try Task.checkCancellation()
-            if [400, 404, 405, 410, 422, 501].contains(status) {
+            if let fallbackURL, [400, 404, 405, 410, 422, 501].contains(status) {
                 (data, status) = try await post(url: fallbackURL, body: body)
                 try Task.checkCancellation()
             }
             modelMs = Int(Date().timeIntervalSince(modelStartedAt) * 1000)
-            guard status == 200 else { throw Failure.http(status) }
+            guard status == 200 else {
+                throw Failure.http(status, BrainRequest.errorMessage(data))
+            }
             let step = try Self.parseStep(data)
             return try await resolve(step, image: image, observation: observation)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            await update(Self.chineseMessage(for: error))
+            await update(chineseMessage(for: error))
             throw error
         }
     }
@@ -281,22 +291,10 @@ actor DeepSeekAgent: PhoneAgent {
         \(historyText)
         请根据当前截图决定下一步，只输出一步。
         """
-        let content: [[String: Any]] = [
-            ["type": "input_text", "text": taskText],
-            ["type": "input_text", "text": "Screen now, \(image.width)x\(image.height) pixels:"],
-            ["type": "input_image",
-             "image_url": "data:image/jpeg;base64," + image.jpeg.base64EncodedString(),
-             "detail": "original"]
-        ]
-        let body: [String: Any] = [
-            "model": model,
-            "instructions": Self.instructions,
-            "reasoning": ["effort": "none"],
-            "tool_choice": "required",
-            "tools": [Self.actTool],
-            "input": [["role": "user", "content": content]]
-        ]
-        return try JSONSerialization.data(withJSONObject: body)
+        return try BrainRequest.body(
+            provider: provider, model: model, reasoningEffort: reasoningEffort,
+            instructions: Self.instructions, taskText: taskText,
+            imageJPEG: image.jpeg, imageWidth: image.width, imageHeight: image.height)
     }
 
     private static let instructions = """
@@ -312,54 +310,6 @@ actor DeepSeekAgent: PhoneAgent {
     - 只有在截图上明确看到任务已完成时才 finish，summary 用中文简述结果。做不到或被挡住也用 finish 说明原因，summary 以“无法”开头，不要反复尝试同一步。
     - small 表示目标很小、需要精确点击时为 true，否则 false。
     """
-
-    private static func variant(_ action: String, fields: [String: Any]) -> [String: Any] {
-        var properties: [String: Any] = ["do": ["type": "string", "enum": [action]]]
-        for (name, schema) in fields { properties[name] = schema }
-        return [
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["do"] + fields.keys.sorted(),
-            "properties": properties
-        ]
-    }
-
-    private static var actTool: [String: Any] {
-        let string: [String: Any] = ["type": "string"]
-        let integer: [String: Any] = ["type": "integer"]
-        let boolean: [String: Any] = ["type": "boolean"]
-        let number: [String: Any] = ["type": "number"]
-        let steps: [[String: Any]] = [
-            variant("tap", fields: ["target": string, "small": boolean, "x": integer, "y": integer]),
-            variant("swipe", fields: ["target": string, "from_x": integer, "from_y": integer,
-                                      "to_x": integer, "to_y": integer]),
-            variant("type", fields: ["text": string]),
-            variant("home", fields: [:]),
-            variant("open_app", fields: ["name": string]),
-            variant("wait", fields: ["seconds": number]),
-            variant("finish", fields: ["summary": string]),
-            variant("ask_confirm", fields: ["what": string])
-        ]
-        return [
-            "type": "function",
-            "name": "act",
-            "description": "在 iPad 上执行下一步操作，每次恰好一步。",
-            "strict": true,
-            "parameters": [
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["steps"],
-                "properties": [
-                    "steps": [
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 1,
-                        "items": ["anyOf": steps]
-                    ]
-                ]
-            ]
-        ]
-    }
 
     /// NOTE (MVP): default URLSession redirect handling is used. A redirect
     /// would re-send the Authorization header only per URLSession's rules
@@ -378,16 +328,7 @@ actor DeepSeekAgent: PhoneAgent {
     // MARK: - Response
 
     private static func parseStep(_ data: Data) throws -> [String: Any] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let output = root["output"] as? [[String: Any]],
-              let call = output.first(where: {
-                  $0["type"] as? String == "function_call" && $0["name"] as? String == "act"
-              }),
-              let arguments = call["arguments"] as? String,
-              let parsed = try? JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any],
-              let steps = parsed["steps"] as? [[String: Any]],
-              let step = steps.first,
-              step["do"] is String else {
+        guard let step = BrainRequest.parseStep(data) else {
             throw Failure.invalidResponse
         }
         return step
@@ -579,26 +520,28 @@ actor DeepSeekAgent: PhoneAgent {
         return Double(total) / Double(a.count)
     }
 
-    private static func chineseMessage(for error: Error) -> String {
+    private func chineseMessage(for error: Error) -> String {
+        let name = provider.displayName
         switch error {
         case Failure.invalidBaseURL:
             return "Base URL 无效，请在设置里检查。"
         case Failure.screenshot:
             return "截图处理失败，任务停止。"
         case Failure.invalidResponse:
-            return "DeepSeek 返回了无法解析的结果，任务停止。"
-        case Failure.http(let code):
+            return "\(name) 返回了无法解析的结果，任务停止。"
+        case Failure.http(let code, let providerMessage):
+            let detail = providerMessage.map { "：\($0)" } ?? ""
             switch code {
-            case 401, 403: return "DeepSeek API Key 无效或无权限（\(code)），请检查设置。"
-            case 402: return "DeepSeek 余额不足（402），任务停止。"
-            case 429: return "DeepSeek 请求太频繁（429），稍后再试。"
-            case 500...599: return "DeepSeek 服务器错误（\(code)），稍后再试。"
-            default: return "DeepSeek 请求失败（HTTP \(code)），任务停止。"
+            case 401, 403: return "\(name) API Key 无效或无权限（HTTP \(code)\(detail)），请检查设置。"
+            case 402: return "\(name) 余额不足（HTTP 402\(detail)），任务停止。"
+            case 429: return "\(name) 请求太频繁（HTTP 429\(detail)），稍后再试。"
+            case 500...599: return "\(name) 服务器错误（HTTP \(code)\(detail)），稍后再试。"
+            default: return "\(name) 请求失败（HTTP \(code)\(detail)），任务停止。"
             }
         case let urlError as URLError:
             return urlError.code == .timedOut
-                ? "DeepSeek 响应超时，任务停止。"
-                : "网络错误，无法连接 DeepSeek，任务停止。"
+                ? "\(name) 响应超时，任务停止。"
+                : "网络错误，无法连接 \(name)，任务停止。"
         default:
             return "执行出错，任务停止。"
         }

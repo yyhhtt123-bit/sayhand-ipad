@@ -128,15 +128,20 @@ final class DeepSeekCallController {
     func startCall() {
         guard !callActive, !starting else { return }
         wireCallbacksIfNeeded()
-        switch settings.currentKeyResult() {
+        switch settings.brainKeyResult() {
         case .found:
             break
         case .notSaved:
-            appendLog("还没有保存 DeepSeek API Key，请先在设置里填写。")
+            appendLog("还没有保存 \(settings.provider.displayName) API Key，请先在设置里填写。")
             showSettings = true
             return
         case .unavailable:
             appendLog("读不到 API Key（可能锁屏），请解锁 iPad 后重试。")
+            return
+        }
+        if case .notSaved = settings.asrKeyResult() {
+            appendLog("还没有保存语音识别（DeepSeek ASR）API Key，请先在设置里填写。")
+            showSettings = true
             return
         }
         starting = true
@@ -287,7 +292,7 @@ final class DeepSeekCallController {
 
     private func transcribe(_ wav: Data) {
         let key: String
-        switch settings.currentKeyResult() {
+        switch settings.asrKeyResult() {
         case .found(let value):
             key = value
         case .notSaved:
@@ -303,7 +308,7 @@ final class DeepSeekCallController {
             }
             return
         }
-        let baseURL = settings.baseURL
+        let baseURL = settings.deepSeekBaseURL
         let sessionID = callSessionID
         let epoch = utteranceEpoch
         // WAV is 24 kHz mono 16-bit, so duration follows from byte count.
@@ -477,11 +482,11 @@ final class DeepSeekCallController {
     private func startTask(_ goal: String, confirmedWhat: String? = nil) {
         guard callActive else { return }
         let key: String
-        switch settings.currentKeyResult() {
+        switch settings.brainKeyResult() {
         case .found(let value):
             key = value
         case .notSaved:
-            appendLog("API Key 已被清除，请在设置里重新填写。")
+            appendLog("\(settings.provider.displayName) API Key 已被清除，请在设置里重新填写。")
             showSettings = true
             return
         case .unavailable:
@@ -491,7 +496,10 @@ final class DeepSeekCallController {
         currentGoal = goal
         lastTaskFailed = false
         if model.startDeepSeekTask(goal: goal, key: key,
-                                   baseURL: settings.baseURL, model: settings.model,
+                                   baseURL: settings.config.baseURL,
+                                   model: settings.config.model,
+                                   provider: settings.provider,
+                                   reasoningEffort: settings.config.reasoningEffort,
                                    confirmedIrreversible: confirmedWhat) {
             taskRunning = true
             appendLog(isBackground
@@ -837,43 +845,80 @@ struct DeepSeekHome: View {
 private struct DeepSeekSettingsView: View {
     let controller: DeepSeekCallController
     @Environment(\.dismiss) private var dismiss
+    @State private var providerInput: BrainProviderKind = .deepseek
     @State private var keyInput = ""
     @State private var modelInput = ""
     @State private var baseInput = ""
+    @State private var effortInput = "none"
+    @State private var asrKeyInput = ""
     @State private var errorText = ""
     @State private var showSetup = false
     @State private var confirmClearKey = false
+
+    private var settings: DeepSeekSettings { controller.settings }
+    private var hasProviderKey: Bool { settings.hasKeys[providerInput] ?? false }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    SecureField(controller.settings.hasKey
-                                    ? "API Key（已保存，留空不修改）"
-                                    : "DeepSeek API Key",
+                    Picker("视觉大脑", selection: $providerInput) {
+                        ForEach(BrainProviderKind.allCases, id: \.self) { kind in
+                            Text(kind.displayName).tag(kind)
+                        }
+                    }
+                    .onChange(of: providerInput) { _, kind in loadConfig(kind) }
+                    SecureField(hasProviderKey
+                                    ? "\(providerInput.displayName) API Key（已保存，留空不修改）"
+                                    : "\(providerInput.displayName) API Key",
                                 text: $keyInput)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("模型（默认 deepseek-flash）", text: $modelInput)
+                    TextField("模型（默认 \(providerInput.defaultModel)）", text: $modelInput)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("Base URL（默认 https://api.deepseek.com）", text: $baseInput)
+                    TextField("Base URL（默认 \(providerInput.defaultBaseURL)）", text: $baseInput)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                    if !errorText.isEmpty {
-                        Text(errorText).foregroundStyle(.red)
+                    Picker("思考强度", selection: $effortInput) {
+                        Text("关（最快）").tag("none")
+                        Text("低").tag("low")
+                        Text("中").tag("medium")
                     }
-                    Button("保存") { save() }
-                    if controller.settings.hasKey {
-                        Button("清除已保存的 API Key", role: .destructive) {
+                    if hasProviderKey {
+                        Button("清除 \(providerInput.displayName) API Key", role: .destructive) {
                             confirmClearKey = true
                         }
                     }
                 } header: {
-                    Text("DeepSeek")
+                    Text("视觉大脑（看截图做决策）")
                 } footer: {
-                    Text("API Key 只保存在本机钥匙串里。通话时，你的语音片段会发送给 DeepSeek 识别，屏幕截图会发送给 DeepSeek 视觉模型。")
+                    Text("选 KEY RUO（GPT）时填 KEY RUO 的 Key，模型默认 gpt-6.3-astra，请求从 iPad 本机网络发出。截图会发送给所选大脑的服务器。")
+                }
+                Section {
+                    SecureField(settings.hasASRKey
+                                    ? "DeepSeek ASR API Key（已保存，留空不修改）"
+                                    : "DeepSeek ASR API Key（留空则用 DeepSeek 大脑的 Key）",
+                                text: $asrKeyInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if settings.hasASRKey {
+                        Button("清除 ASR API Key", role: .destructive) {
+                            do { try settings.clearASRKey(); errorText = "" }
+                            catch { errorText = "清除失败，请解锁 iPad 后重试。" }
+                        }
+                    }
+                } header: {
+                    Text("语音识别（DeepSeek ASR）")
+                } footer: {
+                    Text("GPT 大脑不带语音识别，听你说话仍用 DeepSeek ASR。没单独填 ASR Key 时，自动用 DeepSeek 大脑保存的 Key。")
+                }
+                if !errorText.isEmpty {
+                    Section { Text(errorText).foregroundStyle(.red) }
+                }
+                Section {
+                    Button("保存") { save() }
                 }
                 Section("手机配对") {
                     Button("打开配对 / 连接设置") { showSetup = true }
@@ -891,28 +936,36 @@ private struct DeepSeekSettingsView: View {
             .sheet(isPresented: $showSetup) {
                 NavigationStack { PhoneSetup(model: controller.model) }
             }
-            .confirmationDialog("清除已保存的 API Key？", isPresented: $confirmClearKey) {
+            .confirmationDialog("清除 \(providerInput.displayName) API Key？",
+                                isPresented: $confirmClearKey) {
                 Button("清除", role: .destructive) {
-                    do {
-                        try controller.settings.clearKey()
-                        errorText = ""
-                    } catch {
-                        errorText = "清除失败，请解锁 iPad 后重试。"
-                    }
+                    do { try settings.clearKey(for: providerInput); errorText = "" }
+                    catch { errorText = "清除失败，请解锁 iPad 后重试。" }
                 }
                 Button("取消", role: .cancel) {}
             }
             .onAppear {
-                modelInput = controller.settings.model
-                baseInput = controller.settings.baseURL
+                providerInput = settings.provider
+                loadConfig(settings.provider)
             }
         }
     }
 
+    private func loadConfig(_ kind: BrainProviderKind) {
+        let config = settings.configs[kind]
+        modelInput = config?.model ?? kind.defaultModel
+        baseInput = config?.baseURL ?? kind.defaultBaseURL
+        effortInput = config?.reasoningEffort ?? kind.defaultReasoningEffort
+        keyInput = ""
+    }
+
     private func save() {
         do {
-            try controller.settings.save(key: keyInput, model: modelInput, baseURL: baseInput)
+            try settings.save(provider: providerInput, key: keyInput, model: modelInput,
+                              baseURL: baseInput, reasoningEffort: effortInput,
+                              asrKey: asrKeyInput)
             keyInput = ""
+            asrKeyInput = ""
             errorText = ""
             dismiss()
         } catch let error as DeepSeekSettingsError {

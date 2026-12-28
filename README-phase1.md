@@ -1,4 +1,4 @@
-# sayhand iPad 版 · Phase 1（DeepSeek 通话式语音控机）
+# sayhand iPad 版 · Phase 1（通话式语音控机，DeepSeek / GPT 大脑可选）
 
 通话式，不是按住说话：点一次「开始通话」，切到别的 App 直接说话，
 它自己听、自己识别、自己点。没有语音回复（省钱），只识别你的声音。
@@ -6,8 +6,15 @@
 ## 使用
 
 1. 自签安装（bundle ID `com.wan.sayhandipad` 不变，配对保留）。
-2. 打开 App → 右上齿轮 → 填 DeepSeek API Key（只存 iPad 钥匙串）→ 保存。
-   模型默认 `deepseek-flash`，地址默认 `https://api.deepseek.com`。
+2. 打开 App → 右上齿轮 → 选视觉大脑并填 Key（只存 iPad 钥匙串）→ 保存。
+   - DeepSeek 官方：模型默认 `deepseek-flash`，地址 `https://api.deepseek.com`。
+   - KEY RUO（GPT）：填 KEY RUO 的 Key，模型默认 `gpt-6.3-astra`，
+     地址 `https://api.keyruo.com/v1`，走标准 OpenAI Responses。
+     请求从 iPad 本机网络发出（服务器出口被 KEY RUO 拒的问题可能因此绕开，未验证）。
+   - 自定义：任意 OpenAI Responses 兼容地址/模型。
+   每家 Key 分开保存，切换大脑不用重填。
+   语音识别始终用 DeepSeek ASR：在「语音识别」区填 DeepSeek Key；
+   留空则自动用 DeepSeek 大脑保存的 Key。
 3. 先连 LocalDevVPN，iPad 竖屏、保持解锁。
 4. 点「开始通话」，允许麦克风和通知，状态变「聆听中」。
 5. 切到目标 App，直接说指令，例如「打开通用」「往下滑」「点搜索」。
@@ -27,5 +34,14 @@
 - 防循环：同一步重复 4 次或画面连续 3 步无变化会自动停止并在日志说明。
 - 后台麦克风、多任务同会话、语音切分灵敏度、DeepSeek 接口细节
   都是首次真机验证，出问题看 App 内日志截图反馈。
-- 每步截图会发往 DeepSeek 服务器，敏感页面先结束通话。
+- 每步截图会发往所选大脑的服务器，语音片段发往 DeepSeek ASR，敏感页面先结束通话。
 - 免费签名 7 天到期重签，bundle ID 不要改。
+
+## GPT 大脑对比测试（KEY RUO）
+
+1. 设置里视觉大脑选「KEY RUO（GPT）」，填 KEY RUO Key，模型
+   `gpt-6.3-astra`，思考强度先用「低」；语音识别区确保有 DeepSeek Key。
+2. 开始通话，说「打开微信」，再说「打开文件传输」，看日志每步秒数
+   和点击是否准确；和 DeepSeek 大脑同任务对比速度/准确率。
+3. 若日志报 HTTP 401/403 并带服务商信息，说明 KEY RUO 仍拒 iPad
+   客户端，截图日志反馈；切回 DeepSeek 大脑即可继续用。
