@@ -133,6 +133,12 @@ final class ProbeModel {
     @ObservationIgnored var liveFrameSignal: AsyncStream<Void>.Continuation?
     private(set) var latestFrame: RemoteDisplayFrame?
     private(set) var receivedFrameCount = 0
+    /// Continuous live-screen stream stats (fps / frame age / change).
+    /// Updated at most once a second for UI; ingest itself is per frame.
+    private(set) var liveStats = LiveFrameStats()
+    @ObservationIgnored private var liveStatsRaw = LiveFrameStats()
+    @ObservationIgnored private var liveStatsPublishedAt = Date.distantPast
+    @ObservationIgnored private var lastFingerprintAt = Date.distantPast
     private(set) var lastSelfTapBlocker: String?
     private(set) var targetVisibleAtLastAttempt: Bool?
     private(set) var targetGeometryStatus: ProbeTargetGeometry.Status?
@@ -325,12 +331,50 @@ final class ProbeModel {
     /// on the live session, foreground or background, landscape or
     /// portrait: they need no frames and no model. Returns nil when the
     /// goal is not a native command, true/false for success/failure.
-    /// Latest screen as JPEG for conversational awareness, only when
-    /// fresh. Sent only when chat/task needs it (privacy/cost).
+    /// The live stream's newest frame as JPEG, instantly available —
+    /// frames are pushed continuously during the call, never captured
+    /// on demand. Nil only when the stream is not live.
     func latestScreenJPEG() -> Data? {
-        guard let frame = latestFrame,
-              Date().timeIntervalSince(frame.metadata.receivedAt) < 10 else { return nil }
+        guard let frame = latestFrame, liveStatsRaw.isLive(now: Date()) else { return nil }
         return UIImage(cgImage: frame.image).jpegData(compressionQuality: 0.6)
+    }
+
+    var liveScreenStatus: String {
+        let now = Date()
+        guard liveStats.isLive(now: now), let age = liveStats.frameAge(now: now) else {
+            return "实时画面：未连接"
+        }
+        return String(format: "实时画面 %.0f fps · 帧龄 %.1fs",
+                      liveStats.fps(now: now), age)
+    }
+
+    /// Per-frame ingest from the continuous paired stream: timestamp,
+    /// throttled fingerprint, change detection. Local only — cloud
+    /// calls claim keyframes from this buffer, never every frame.
+    func ingestLiveFrame(_ frame: RemoteDisplayFrame) {
+        let now = frame.metadata.receivedAt
+        var fingerprint: [UInt8] = []
+        if now.timeIntervalSince(lastFingerprintAt) > 0.25 {
+            lastFingerprintAt = now
+            fingerprint = Self.fingerprint(frame.image)
+        }
+        liveStatsRaw.ingest(at: now, fingerprint: fingerprint)
+        if now.timeIntervalSince(liveStatsPublishedAt) > 1 {
+            liveStatsPublishedAt = now
+            liveStats = liveStatsRaw
+        }
+    }
+
+    private static func fingerprint(_ image: CGImage) -> [UInt8] {
+        let side = 16
+        var pixels = [UInt8](repeating: 0, count: side * side)
+        guard let context = CGContext(
+            data: &pixels, width: side, height: side, bitsPerComponent: 8,
+            bytesPerRow: side, space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return [] }
+        context.interpolationQuality = .low
+        context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        return pixels
     }
 
     func performNativeDeepSeekCommand(goal: String) async -> Bool? {
@@ -880,6 +924,7 @@ final class ProbeModel {
                         if self.parkedToken != 0 { continue }
                         self.previousFrameTime = self.latestFrame?.metadata.receivedAt ?? .distantPast
                         self.latestFrame = frame
+                        self.ingestLiveFrame(frame)
                         self.liveFrameSignal?.yield(())
                         self.receivedFrameCount += 1
                         // Voice sessions consume the latest image directly. Skip

@@ -1,0 +1,31 @@
+import Foundation
+import Testing
+@testable import CellUse
+
+@Test func liveFrameStatsFpsAgeChange() {
+    var stats = LiveFrameStats()
+    let t0 = Date(timeIntervalSince1970: 1000)
+    let dark = [UInt8](repeating: 10, count: 256)
+    let bright = [UInt8](repeating: 200, count: 256)
+    #expect(!stats.ingest(at: t0, fingerprint: dark))
+    #expect(!stats.ingest(at: t0.addingTimeInterval(0.1), fingerprint: dark))
+    #expect(stats.ingest(at: t0.addingTimeInterval(0.2), fingerprint: bright))
+    #expect(stats.frameCount == 3)
+    #expect(stats.isLive(now: t0.addingTimeInterval(0.5)))
+    #expect(!stats.isLive(now: t0.addingTimeInterval(10)))
+    #expect(stats.fps(now: t0.addingTimeInterval(0.2)) > 5)
+    // Keyframe: first claim sends, identical screen does not re-send,
+    // changed screen does.
+    #expect(stats.claimKeyframe(at: t0.addingTimeInterval(0.3)))
+    #expect(!stats.claimKeyframe(at: t0.addingTimeInterval(0.4)))
+    stats.ingest(at: t0.addingTimeInterval(0.5), fingerprint: dark)
+    #expect(stats.claimKeyframe(at: t0.addingTimeInterval(0.6)))
+}
+
+@Test func screenQuestionDetection() {
+    #expect(ScreenQuestion.refersToScreen("底部状态栏有哪些APP？"))
+    #expect(ScreenQuestion.refersToScreen("你连接的有什么？"))
+    #expect(ScreenQuestion.refersToScreen("屏幕上有什么"))
+    #expect(ScreenQuestion.refersToScreen("Dock 里都有啥"))
+    #expect(!ScreenQuestion.refersToScreen("今天天气怎么样"))
+}

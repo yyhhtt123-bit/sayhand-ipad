@@ -767,10 +767,18 @@ final class DeepSeekCallController {
         let baseURL = settings.config.baseURL
         let modelName = settings.config.model
         let history = chatHistory
-        // Screen awareness only when the chat plausibly refers to it.
-        let wantsScreen = ["屏幕", "画面", "这个", "这是什么", "看到", "在干嘛", "打开了什么"]
-            .contains { text.contains($0) }
-        let screen = wantsScreen ? model.latestScreenJPEG() : nil
+        // She lives here and the frame stream is continuous: chat
+        // always carries the newest live frame by default, so screen /
+        // dock / app questions are answered from what she actually
+        // sees right now — never "no screenshot".
+        let screen = model.latestScreenJPEG()
+        if screen != nil {
+            appendLog("（带实时画面回答：\(model.liveScreenStatus)）")
+        } else if ScreenQuestion.refersToScreen(text) {
+            appendLog("实时画面未连接，无法看屏。")
+            say("主人，实时画面现在没连上，我看不到屏幕。确认 LocalDevVPN 开着、通话在进行，我就能一直看着。")
+            return
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard let url = BrainEndpoints.responsesURL(provider: provider, baseURL: baseURL),
@@ -887,6 +895,12 @@ struct DeepSeekHome: View {
                 Spacer()
                 Image(systemName: controller.callActive ? "mic.fill" : "mic.slash")
                     .foregroundStyle(controller.callActive ? .green : .secondary)
+            }
+            if controller.callActive {
+                Text(controller.model.liveScreenStatus)
+                    .font(.caption)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(.secondary)
             }
             if !controller.transcript.isEmpty {
                 Text("最近一句：\(controller.transcript)")

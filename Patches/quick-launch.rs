@@ -167,6 +167,40 @@ mod quick_launch {
         elapsed.as_millis().min(i32::MAX as u128) as i32
     }
 
+    /// Localized/English system-app name -> bundle id. Caller must
+    /// verify the bundle is in the installed list before launching.
+    fn system_bundle(key: &str) -> Option<&'static str> {
+        Some(match key {
+            "照片" | "相册" | "photos" => "com.apple.mobileslideshow",
+            "相机" | "camera" => "com.apple.camera",
+            "设置" | "settings" => "com.apple.Preferences",
+            "备忘录" | "notes" => "com.apple.mobilenotes",
+            "文件" | "files" => "com.apple.DocumentsApp",
+            "音乐" | "music" => "com.apple.Music",
+            "tv" | "电视" => "com.apple.tv",
+            "地图" | "maps" => "com.apple.Maps",
+            "天气" | "weather" => "com.apple.weather",
+            "时钟" | "clock" => "com.apple.mobiletimer",
+            "日历" | "calendar" => "com.apple.mobilecal",
+            "提醒事项" | "reminders" => "com.apple.reminders",
+            "计算器" | "calculator" => "com.apple.calculator",
+            "语音备忘录" | "voicememos" => "com.apple.VoiceMemos",
+            "邮件" | "mail" => "com.apple.mobilemail",
+            "信息" | "messages" => "com.apple.MobileSMS",
+            "facetime通话" | "facetime" => "com.apple.facetime",
+            "appstore" => "com.apple.AppStore",
+            "safari" => "com.apple.mobilesafari",
+            "图书" | "books" => "com.apple.iBooks",
+            "播客" | "podcasts" => "com.apple.podcasts",
+            "查找" | "findmy" => "com.apple.findmy",
+            "快捷指令" | "shortcuts" => "com.apple.shortcuts",
+            "健康" | "health" => "com.apple.Health",
+            "钱包" | "wallet" => "com.apple.Passbook",
+            "通讯录" | "contacts" => "com.apple.MobileAddressBook",
+            _ => return None,
+        })
+    }
+
     pub(super) async fn serve(mut adapter: super::tcp::handle::AdapterHandle,
                               mut handshake: super::RsdHandshake) {
         use idevice::{RsdService, core_device::AppServiceClient};
@@ -179,6 +213,7 @@ mod quick_launch {
         // Cache only visible names on this connection. Preserve ambiguity and
         // never extend the lifetime on a hit. Suspension drops the worker.
         let mut names = std::collections::HashMap::<String, Option<String>>::new();
+        let mut bundles = std::collections::HashSet::<String>::new();
         let mut refreshed = None::<tokio::time::Instant>;
         loop {
             // Prewarm when first polled. Never replay a possibly delivered
@@ -213,16 +248,28 @@ mod quick_launch {
                                 return -2;
                             };
                             names.clear();
+                            bundles.clear();
                             for app in installed {
-                                if app.is_hidden || app.is_internal || app.is_app_clip { continue; }
+                                if app.is_app_clip { continue; }
+                                bundles.insert(app.bundle_identifier.clone());
+                                if app.is_hidden || app.is_internal { continue; }
                                 names.entry(display_key(&app.name))
                                     .and_modify(|entry| *entry = None)
                                     .or_insert(Some(app.bundle_identifier));
                             }
                             refreshed = Some(tokio::time::Instant::now());
                         }
-                        let Some(Some(bundle)) = names.get(name) else { return -5 };
-                        bundle.as_str()
+                        // list_apps returns unlocalized bundle names for
+                        // system apps (Photos, Settings, ...), so a
+                        // localized request (照片) never matches by name.
+                        // Resolve known system apps by bundle id, but
+                        // only when that bundle is actually installed.
+                        if let Some(Some(bundle)) = names.get(name) {
+                            bundle.as_str()
+                        } else if let Some(bundle) = system_bundle(name)
+                            .filter(|bundle| bundles.contains(*bundle)) {
+                            bundle
+                        } else { return -5 }
                     }
                 };
                 // The request may have expired or been cancelled during lookup.
@@ -235,6 +282,7 @@ mod quick_launch {
             if matches!(status, -2 | -3 | -4) {
                 client = None;
                 names.clear();
+                bundles.clear();
                 refreshed = None;
             }
             finish(id, status);
