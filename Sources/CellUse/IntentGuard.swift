@@ -28,11 +28,11 @@ public enum IntentGuard {
            !s.contains("什么"), !s.contains("会不会"), !s.contains("如果") {
             return .command
         }
-        if NativeCommandMatcher.match(raw) != nil { return .command }
         let mentionsOpen = s.contains("打开") || s.contains("开启") || s.contains("启动")
         if mentionsOpen, questionMarkers.contains(where: { s.contains($0) }) {
             return .chat
         }
+        if NativeCommandMatcher.match(raw) != nil { return .command }
         if s.hasSuffix("吗") || s.hasSuffix("么") || s.contains("？") || s.contains("?") {
             return mentionsOpen ? .chat : .chat
         }
