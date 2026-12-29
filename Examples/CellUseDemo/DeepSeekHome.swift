@@ -448,32 +448,72 @@ final class DeepSeekCallController {
     }
 
     private func submitGoal(_ goal: String, confirmedWhat: String? = nil) {
-        // Native commands (返回桌面 / 打开X) run immediately, even in
-        // this app and in landscape, and supersede any stuck task.
+        // High-confidence native commands run instantly, no model.
         if let native = NativeCommandMatcher.match(goal) {
-            if taskRunning {
-                model.cancelDeepSeekTask()
-                taskRunning = false
-                appendLog("已停止当前任务，优先执行：\(goal)")
-            }
-            queuedGoal = nil
-            queuedConfirmedWhat = nil
-            appendLog("听到「\(goal)」，识别为：\(native.logDescription)，立即执行")
+            executeNative(native, heard: goal)
+            return
+        }
+        // Uncertain utterance: let the brain model understand intent
+        // (colloquial names, ASR homophones) instead of demanding
+        // precise speech. Confirmed resubmits skip parsing.
+        if confirmedWhat == nil, case .found(let key) = settings.brainKeyResult() {
+            appendLog("听到「\(goal)」，正在理解你的意思…")
+            let provider = settings.provider
+            let baseURL = settings.config.baseURL
+            let modelName = settings.config.model
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let result = await self.model.performNativeDeepSeekCommand(goal: goal)
-                if result == true {
-                    self.appendLog("已执行：\(native.logDescription)。继续说话可下达下一个任务。")
-                } else if case .openApp(let name) = native {
-                    let msg = "没找到这个 App：听到「\(goal)」，按「\(name)」查找没找到（未安装或名称对不上），或连接未就绪。"
-                    self.appendLog(msg)
-                    self.notifyIfBackground(title: "没找到这个 App", body: msg)
-                } else {
-                    self.appendLog("没能执行：\(native.logDescription)（听到「\(goal)」），连接未就绪，请确认 LocalDevVPN 已开启。")
+                let intent = await Self.parseIntent(
+                    transcript: goal, provider: provider, baseURL: baseURL,
+                    model: modelName, key: key)
+                switch intent {
+                case .home(let reason):
+                    self.appendLog("理解为：返回桌面（\(reason)）")
+                    self.executeNative(.home, heard: goal)
+                case .openApp(let name, let reason):
+                    self.appendLog("理解为：打开「\(name)」\(reason.isEmpty ? "" : "（\(reason)）")")
+                    self.executeNative(.openApp(name: name), heard: goal)
+                case .stop:
+                    self.stopCurrentTask(reason: "已停止当前任务。")
+                case .task(let taskGoal, let reason):
+                    self.appendLog("理解为任务：\(taskGoal)\(reason.isEmpty ? "" : "（\(reason)）")")
+                    self.submitTaskGoal(taskGoal.isEmpty ? goal : taskGoal)
+                case .confirm, .unknown, nil:
+                    // Fall back to treating it as a task for the vision
+                    // agent, which can also ask for confirmation.
+                    self.submitTaskGoal(goal)
                 }
             }
             return
         }
+        submitTaskGoal(goal, confirmedWhat: confirmedWhat)
+    }
+
+    private func executeNative(_ native: NativeCommand, heard goal: String) {
+        if taskRunning {
+            model.cancelDeepSeekTask()
+            taskRunning = false
+            appendLog("已停止当前任务，优先执行：\(native.logDescription)")
+        }
+        queuedGoal = nil
+        queuedConfirmedWhat = nil
+        appendLog("听到「\(goal)」，识别为：\(native.logDescription)，立即执行")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await self.model.performNativeCommand(native)
+            if result == true {
+                self.appendLog("已执行：\(native.logDescription)。继续说话可下达下一个任务。")
+            } else if case .openApp(let name) = native {
+                let msg = "没找到这个 App：听到「\(goal)」，按「\(name)」查找没找到（未安装或名称对不上），或连接未就绪。"
+                self.appendLog(msg)
+                self.notifyIfBackground(title: "没找到这个 App", body: msg)
+            } else {
+                self.appendLog("没能执行：\(native.logDescription)（听到「\(goal)」），连接未就绪，请确认 LocalDevVPN 已开启。")
+            }
+        }
+    }
+
+    private func submitTaskGoal(_ goal: String, confirmedWhat: String? = nil) {
         if taskRunning {
             queuedGoal = goal
             queuedConfirmedWhat = confirmedWhat
@@ -481,6 +521,26 @@ final class DeepSeekCallController {
         } else {
             startTask(goal, confirmedWhat: confirmedWhat)
         }
+    }
+
+    /// One small text-only intent request to the brain model.
+    private static func parseIntent(transcript: String, provider: BrainProviderKind,
+                                    baseURL: String, model: String,
+                                    key: String) async -> ParsedIntent? {
+        guard let url = BrainEndpoints.responsesURL(provider: provider, baseURL: baseURL),
+              let body = try? IntentRequest.body(
+                provider: provider, model: model, transcript: transcript,
+                appNames: Array(Set(NativeCommandMatcher.appAliases.values)).sorted())
+        else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return IntentRequest.parse(data)
     }
 
     private func startTask(_ goal: String, confirmedWhat: String? = nil) {

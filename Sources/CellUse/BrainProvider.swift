@@ -205,3 +205,94 @@ public enum BrainRequest {
         return nil
     }
 }
+
+/// LLM intent understanding for utterances the deterministic matcher
+/// is not confident about. People name things differently and ASR
+/// mishears; the model resolves colloquial names / homophones into a
+/// structured intent. Text-only, one small request.
+public enum ParsedIntent: Equatable, Sendable {
+    case home(reason: String)
+    case openApp(name: String, reason: String)
+    case task(goal: String, reason: String)
+    case stop(reason: String)
+    case confirm(reason: String)
+    case unknown(reason: String)
+}
+
+public enum IntentRequest {
+    public static func instructions(appNames: [String]) -> String {
+        """
+        你是 iPad 语音助手的意图理解器。用户说话随意、叫法各异，语音识别还可能听错字（同音字）。不要要求用户说得标准，你来理解他想干什么。
+        判断意图，只调用 intent 工具一次：
+        - home：想回桌面/主屏幕（包括只说「桌面」、听错成「番外桌面」等）
+        - open_app：想打开某个 App，name 填 App 在 iPad 上的显示名。口语叫法要换算：相册->照片，浏览器->Safari，笔记->备忘录，闹钟->时钟，录音->语音备忘录，邮箱->邮件，威信->微信。常见 App 显示名参考：\(appNames.joined(separator: "、"))。不在列表里的也按你知道的显示名填。
+        - task：需要在 App 内操作的多步任务（点菜单、发消息、搜索等），goal 用一句话复述清楚要做什么，保留原意。
+        - stop：想停止当前任务。
+        - confirm：确认执行刚才待确认的操作。
+        - unknown：实在听不懂。
+        「打开桌面上的微信」是 open_app 微信，不是 home。reason 用几个字说明判断依据。
+        """
+    }
+
+    public static func body(provider: BrainProviderKind, model: String,
+                            transcript: String, appNames: [String]) throws -> Data {
+        let tool: [String: Any] = [
+            "type": "function", "name": "intent", "strict": true,
+            "description": "输出理解到的用户意图",
+            "parameters": [
+                "type": "object", "additionalProperties": false,
+                "required": ["kind", "name", "goal", "reason"],
+                "properties": [
+                    "kind": ["type": "string",
+                             "enum": ["home", "open_app", "task", "stop", "confirm", "unknown"]],
+                    "name": ["type": "string"],
+                    "goal": ["type": "string"],
+                    "reason": ["type": "string"],
+                ],
+            ],
+        ]
+        var body: [String: Any] = [
+            "model": model,
+            "instructions": instructions(appNames: appNames),
+            "reasoning": ["effort": "none"],
+            "tool_choice": "required",
+            "tools": [tool],
+            "input": [["role": "user",
+                       "content": [["type": "input_text",
+                                    "text": "用户说：「\(transcript)」"]]]],
+        ]
+        if provider != .deepseek { body["parallel_tool_calls"] = false }
+        return try JSONSerialization.data(withJSONObject: body)
+    }
+
+    public static func parse(_ data: Data) -> ParsedIntent? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let output = root["output"] as? [[String: Any]] else { return nil }
+        for item in output where item["type"] as? String == "function_call"
+            && item["name"] as? String == "intent" {
+            let parsed: [String: Any]?
+            if let arguments = item["arguments"] as? String {
+                parsed = try? JSONSerialization.jsonObject(
+                    with: Data(arguments.utf8)) as? [String: Any]
+            } else {
+                parsed = item["arguments"] as? [String: Any]
+            }
+            guard let kind = parsed?["kind"] as? String else { continue }
+            let name = parsed?["name"] as? String ?? ""
+            let goal = parsed?["goal"] as? String ?? ""
+            let reason = parsed?["reason"] as? String ?? ""
+            switch kind {
+            case "home": return .home(reason: reason)
+            case "open_app":
+                guard !name.isEmpty else { return .unknown(reason: reason) }
+                return .openApp(name: NativeCommandMatcher.normalizedAppName(name),
+                                reason: reason)
+            case "task": return .task(goal: goal.isEmpty ? name : goal, reason: reason)
+            case "stop": return .stop(reason: reason)
+            case "confirm": return .confirm(reason: reason)
+            default: return .unknown(reason: reason)
+            }
+        }
+        return nil
+    }
+}

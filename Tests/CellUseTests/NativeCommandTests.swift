@@ -40,3 +40,32 @@ import Testing
     #expect(NativeCommandMatcher.match("打开电话") == .openApp(name: "FaceTime通话"))
     #expect(NativeCommandMatcher.match("打开B站") == .openApp(name: "哔哩哔哩"))
 }
+
+import Foundation
+
+@Test func intentParseMock() {
+    func payload(_ args: String) -> Data {
+        Data("""
+        {"output":[{"type":"function_call","name":"intent","arguments":\(args.debugDescription)}]}
+        """.utf8)
+    }
+    #expect(IntentRequest.parse(payload(
+        #"{"kind":"home","name":"","goal":"","reason":"番外是返回听错"}"#))
+        == .home(reason: "番外是返回听错"))
+    #expect(IntentRequest.parse(payload(
+        #"{"kind":"open_app","name":"照片","goal":"","reason":"相册口语叫法"}"#))
+        == .openApp(name: "照片", reason: "相册口语叫法"))
+    #expect(IntentRequest.parse(payload(
+        #"{"kind":"task","name":"","goal":"在微信里打开文件传输","reason":"多步"}"#))
+        == .task(goal: "在微信里打开文件传输", reason: "多步"))
+    #expect(IntentRequest.parse(Data("{}".utf8)) == nil)
+}
+
+@Test func intentRequestBody() throws {
+    let data = try IntentRequest.body(provider: .deepseek, model: "deepseek-flash",
+                                      transcript: "番外桌面", appNames: ["照片", "微信"])
+    let root = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    #expect(root["model"] as? String == "deepseek-flash")
+    let tools = try #require(root["tools"] as? [[String: Any]])
+    #expect(tools.first?["name"] as? String == "intent")
+}

@@ -326,9 +326,13 @@ final class ProbeModel {
     /// portrait: they need no frames and no model. Returns nil when the
     /// goal is not a native command, true/false for success/failure.
     func performNativeDeepSeekCommand(goal: String) async -> Bool? {
-        let isHome = DeepSeekAgent.isHomeGoal(goal)
-        let appName = DeepSeekAgent.openAppGoalName(goal)
-        guard isHome || appName != nil else { return nil }
+        guard let command = NativeCommandMatcher.match(goal) else { return nil }
+        return await performNativeCommand(command)
+    }
+
+    func performNativeCommand(_ command: NativeCommand) async -> Bool? {
+        let isHome = command == .home
+        let appName: String? = if case .openApp(let name) = command { name } else { nil }
         guard deepSeekCallActive, !closing, hasSession, inputReady,
               !evidence.ended, let session else { return false }
         if isHome {
