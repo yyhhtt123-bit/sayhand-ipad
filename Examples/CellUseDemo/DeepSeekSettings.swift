@@ -120,6 +120,8 @@ final class DeepSeekSettings {
     /// off KEY RUO/custom). Stored once user flips it.
     private(set) var doubleSendOverride: Bool?
     var doubleSend: Bool { doubleSendOverride ?? (provider == .deepseek) }
+    /// System TTS voice replies (free, on-device). Default on.
+    private(set) var ttsEnabled: Bool
 
     private static func vault(for provider: BrainProviderKind) -> DeepSeekKeyVault {
         // DeepSeek keeps the legacy account so saved keys survive.
@@ -153,6 +155,7 @@ final class DeepSeekSettings {
         hasKeys = loadedKeys
         hasASRKey = Self.asrVault.read() != nil
         doubleSendOverride = defaults.object(forKey: "brain.doubleSend") as? Bool
+        ttsEnabled = defaults.object(forKey: "brain.tts") as? Bool ?? true
     }
 
     var config: Config { configs[provider] ?? Config(model: provider.defaultModel,
@@ -179,7 +182,7 @@ final class DeepSeekSettings {
     /// never displays existing secrets.
     func save(provider newProvider: BrainProviderKind, key: String, model: String,
               baseURL: String, reasoningEffort: String, asrKey: String,
-              doubleSend: Bool? = nil) throws {
+              doubleSend: Bool? = nil, ttsEnabled: Bool? = nil) throws {
         let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveBase = trimmedBase.isEmpty ? newProvider.defaultBaseURL : trimmedBase
         guard BrainEndpoints.normalizedBase(effectiveBase) != nil else {
@@ -202,6 +205,10 @@ final class DeepSeekSettings {
             reasoningEffort: reasoningEffort.isEmpty
                 ? newProvider.defaultReasoningEffort : reasoningEffort)
         provider = newProvider
+        if let ttsEnabled {
+            self.ttsEnabled = ttsEnabled
+            UserDefaults.standard.set(ttsEnabled, forKey: "brain.tts")
+        }
         if let doubleSend {
             doubleSendOverride = doubleSend
             UserDefaults.standard.set(doubleSend, forKey: "brain.doubleSend")

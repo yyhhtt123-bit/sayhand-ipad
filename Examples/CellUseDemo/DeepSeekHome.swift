@@ -36,6 +36,12 @@ final class DeepSeekCallController {
         let createdAt: Date
     }
     private(set) var pendingConfirm: PendingConfirm?
+    /// Conversation with pipi: (isPipi, text), newest last.
+    private(set) var dialogue: [(id: UUID, isPipi: Bool, text: String)] = []
+    @ObservationIgnored private var clarification: ClarificationState?
+    @ObservationIgnored private var chatHistory: [(role: String, text: String)] = []
+    @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
+    @ObservationIgnored private var speakingUntil = Date.distantPast
     var pendingConfirmWhat: String? { pendingConfirm?.what }
     var showSettings = false
     var showSetup = false
@@ -271,6 +277,9 @@ final class DeepSeekCallController {
         case .segment(let wav):
             listener.setSpeaking(false)
             resetIdleTimer()
+            // Echo guard: ignore mic while pipi speaks + short tail,
+            // so her own voice never triggers commands.
+            if Date() < speakingUntil { return }
             transcribe(wav)
         case .speechDiscarded:
             listener.setSpeaking(false)
@@ -351,7 +360,7 @@ final class DeepSeekCallController {
                 }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
-                    self.appendLog("没听清，请再说一次。")
+                    self.askClarification("抱歉主人，我没听清，你再说一次？", context: "")
                 } else {
                     self.transcript = trimmed
                     let asrMs = Int(Date().timeIntervalSince(asrStartedAt) * 1000)
@@ -378,6 +387,14 @@ final class DeepSeekCallController {
         if !candidates.isDisjoint(with: stopWords) {
             stopCurrentTask(reason: "已停止当前任务。")
             return
+        }
+        if let clar = clarification {
+            clarification = nil
+            if clar.isLive() {
+                appendDialogue(isPipi: false, text: text)
+                submitGoal(clar.resolvedGoal(answer: text))
+                return
+            }
         }
         if let pending = pendingConfirm {
             // Strict confirmation (P0-1): only an explicit confirm phrase
@@ -478,9 +495,14 @@ final class DeepSeekCallController {
                 case .task(let taskGoal, let reason):
                     self.appendLog("理解为任务：\(taskGoal)\(reason.isEmpty ? "" : "（\(reason)）")")
                     self.submitTaskGoal(taskGoal.isEmpty ? goal : taskGoal)
-                case .confirm, .unknown, nil:
-                    // Fall back to treating it as a task for the vision
-                    // agent, which can also ask for confirmation.
+                case .chat:
+                    self.chatReply(to: goal)
+                case .unknown(let reason):
+                    self.askClarification(
+                        "抱歉主人，我没太听懂，你是想让我打开什么，还是做件事？",
+                        context: goal)
+                    _ = reason
+                case .confirm, nil:
                     self.submitTaskGoal(goal)
                 }
             }
@@ -577,6 +599,9 @@ final class DeepSeekCallController {
     }
 
     func stopCurrentTask(reason: String = "已停止当前任务。") {
+        synthesizer.stopSpeaking(at: .immediate)
+        speakingUntil = .distantPast
+        clarification = nil
         // Invalidate every ASR segment received before this stop (voice
         // keyword or the stop button): a slower long utterance must not
         // land afterwards and restart a task (P0-2).
@@ -701,6 +726,74 @@ final class DeepSeekCallController {
         }
     }
 
+
+    // MARK: - Conversation (pipi)
+
+    func appendDialogue(isPipi: Bool, text: String) {
+        dialogue.append((id: UUID(), isPipi: isPipi, text: text))
+        if dialogue.count > 30 { dialogue.removeFirst(dialogue.count - 30) }
+        appendLog(isPipi ? "皮皮：\(text)" : "你：\(text)")
+    }
+
+    /// Speak + bubble + background notification. System TTS is free.
+    func say(_ text: String) {
+        appendDialogue(isPipi: true, text: text)
+        notifyIfBackground(title: "皮皮", body: text)
+        guard settings.ttsEnabled else { return }
+        synthesizer.stopSpeaking(at: .immediate)
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        utterance.rate = 0.52
+        // Rough duration estimate for the echo guard.
+        speakingUntil = Date().addingTimeInterval(
+            Double(text.count) * 0.22 + 0.6)
+        synthesizer.speak(utterance)
+    }
+
+    func askClarification(_ question: String, context: String) {
+        clarification = ClarificationState(question: question, context: context)
+        say(question)
+    }
+
+    private func chatReply(to text: String) {
+        appendDialogue(isPipi: false, text: text)
+        chatHistory.append((role: "user", text: text))
+        if chatHistory.count > 12 { chatHistory.removeFirst(chatHistory.count - 12) }
+        guard case .found(let key) = settings.brainKeyResult() else {
+            say("主人，我还没连上大脑，先在设置里填一下 Key 吧。")
+            return
+        }
+        let provider = settings.provider
+        let baseURL = settings.config.baseURL
+        let modelName = settings.config.model
+        let history = chatHistory
+        // Screen awareness only when the chat plausibly refers to it.
+        let wantsScreen = ["屏幕", "画面", "这个", "这是什么", "看到", "在干嘛", "打开了什么"]
+            .contains { text.contains($0) }
+        let screen = wantsScreen ? model.latestScreenJPEG() : nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let url = BrainEndpoints.responsesURL(provider: provider, baseURL: baseURL),
+                  let body = try? ChatRequest.body(provider: provider, model: modelName,
+                                                   history: history, screenJPEG: screen)
+            else { self.say("主人，我这边有点卡，稍后再聊？"); return }
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 30
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let reply = ChatRequest.parseReply(data) else {
+                self.say("主人，我没想好怎么回，你再说一遍？")
+                return
+            }
+            self.chatHistory.append((role: "assistant", text: reply))
+            self.say(reply)
+        }
+    }
+
     private func appendLog(_ text: String) {
         log.append(LogEntry(text: text))
         if log.count > 20 { log.removeFirst(log.count - 20) }
@@ -745,6 +838,7 @@ struct DeepSeekHome: View {
                     if !returning && !controller.callActive {
                         pairingHint
                     }
+                    dialogueList
                     instructions
                     logList
                 }
@@ -869,6 +963,28 @@ struct DeepSeekHome: View {
                     in: RoundedRectangle(cornerRadius: 16))
     }
 
+
+    private var dialogueList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !controller.dialogue.isEmpty {
+                Text("和皮皮说话").font(.headline)
+                ForEach(controller.dialogue, id: \.id) { entry in
+                    HStack {
+                        if entry.isPipi { Spacer(minLength: 40) }
+                        Text(entry.text)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(entry.isPipi
+                                ? Color.pink.opacity(0.18)
+                                : Color.blue.opacity(0.15),
+                                in: RoundedRectangle(cornerRadius: 14))
+                        if !entry.isPipi { Spacer(minLength: 40) }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var instructions: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("使用方法").font(.headline)
@@ -917,6 +1033,7 @@ private struct DeepSeekSettingsView: View {
     @State private var effortInput = "none"
     @State private var asrKeyInput = ""
     @State private var doubleSendInput = true
+    @State private var ttsInput = true
     @State private var errorText = ""
     @State private var showSetup = false
     @State private var confirmClearKey = false
@@ -949,6 +1066,7 @@ private struct DeepSeekSettingsView: View {
                         .keyboardType(.URL)
                     Toggle("双发竞速（同请求发两次取先回的，费用翻倍）",
                            isOn: $doubleSendInput)
+                    Toggle("皮皮语音回复（系统朗读，免费）", isOn: $ttsInput)
                     Picker("思考强度", selection: $effortInput) {
                         Text("关（最快）").tag("none")
                         Text("低").tag("low")
@@ -1015,6 +1133,7 @@ private struct DeepSeekSettingsView: View {
             .onAppear {
                 providerInput = settings.provider
                 doubleSendInput = settings.doubleSend
+                ttsInput = settings.ttsEnabled
                 loadConfig(settings.provider)
             }
         }
@@ -1032,7 +1151,8 @@ private struct DeepSeekSettingsView: View {
         do {
             try settings.save(provider: providerInput, key: keyInput, model: modelInput,
                               baseURL: baseInput, reasoningEffort: effortInput,
-                              asrKey: asrKeyInput, doubleSend: doubleSendInput)
+                              asrKey: asrKeyInput, doubleSend: doubleSendInput,
+                              ttsEnabled: ttsInput)
             keyInput = ""
             asrKeyInput = ""
             errorText = ""

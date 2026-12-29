@@ -325,6 +325,14 @@ final class ProbeModel {
     /// on the live session, foreground or background, landscape or
     /// portrait: they need no frames and no model. Returns nil when the
     /// goal is not a native command, true/false for success/failure.
+    /// Latest screen as JPEG for conversational awareness, only when
+    /// fresh. Sent only when chat/task needs it (privacy/cost).
+    func latestScreenJPEG() -> Data? {
+        guard let frame = latestFrame,
+              Date().timeIntervalSince(frame.metadata.receivedAt) < 10 else { return nil }
+        return UIImage(cgImage: frame.image).jpegData(compressionQuality: 0.6)
+    }
+
     func performNativeDeepSeekCommand(goal: String) async -> Bool? {
         guard let command = NativeCommandMatcher.match(goal) else { return nil }
         return await performNativeCommand(command)

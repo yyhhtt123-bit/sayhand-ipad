@@ -216,6 +216,7 @@ public enum ParsedIntent: Equatable, Sendable {
     case task(goal: String, reason: String)
     case stop(reason: String)
     case confirm(reason: String)
+    case chat(reason: String)
     case unknown(reason: String)
 }
 
@@ -229,7 +230,8 @@ public enum IntentRequest {
         - task：需要在 App 内操作的多步任务（点菜单、发消息、搜索等），goal 用一句话复述清楚要做什么，保留原意。
         - stop：想停止当前任务。
         - confirm：确认执行刚才待确认的操作。
-        - unknown：实在听不懂。
+        - chat：不是指令，是闲聊、提问、打招呼，或问你屏幕上有什么/你是谁。
+        - unknown：实在听不懂、信息不足需要反问。
         「打开桌面上的微信」是 open_app 微信，不是 home。reason 用几个字说明判断依据。
         """
     }
@@ -244,7 +246,7 @@ public enum IntentRequest {
                 "required": ["kind", "name", "goal", "reason"],
                 "properties": [
                     "kind": ["type": "string",
-                             "enum": ["home", "open_app", "task", "stop", "confirm", "unknown"]],
+                             "enum": ["home", "open_app", "task", "stop", "confirm", "chat", "unknown"]],
                     "name": ["type": "string"],
                     "goal": ["type": "string"],
                     "reason": ["type": "string"],
@@ -290,9 +292,74 @@ public enum IntentRequest {
             case "task": return .task(goal: goal.isEmpty ? name : goal, reason: reason)
             case "stop": return .stop(reason: reason)
             case "confirm": return .confirm(reason: reason)
+            case "chat": return .chat(reason: reason)
             default: return .unknown(reason: reason)
             }
         }
         return nil
+    }
+}
+
+
+/// Conversational reply as pipi, a person living in the iPad.
+/// Session history + optional current-screen image for awareness.
+public enum ChatRequest {
+    public static let persona = """
+    你是皮皮（pipi），住在这台 iPad 里的人，能看见屏幕、能动手操作，也能陪主人聊天。说话像真人：第一人称、自然、简短，一两句为主，不说教、不报流水账、不自称 AI 助手。主人叫 WAN，你可以叫他主人。没听清或不确定就直接问。附了屏幕图时，结合你看到的画面回答，没看到就别编。
+    """
+
+    public static func body(provider: BrainProviderKind, model: String,
+                            history: [(role: String, text: String)],
+                            screenJPEG: Data?) throws -> Data {
+        var input: [[String: Any]] = history.map {
+            ["role": $0.role, "content": [["type": "input_text", "text": $0.text]]]
+        }
+        if let screenJPEG, var last = input.last,
+           var content = last["content"] as? [[String: Any]] {
+            content.append(["type": "input_image",
+                            "image_url": "data:image/jpeg;base64,"
+                                + screenJPEG.base64EncodedString(),
+                            "detail": provider == .deepseek ? "original" : "high"])
+            last["content"] = content
+            input[input.count - 1] = last
+        }
+        let body: [String: Any] = [
+            "model": model,
+            "instructions": persona,
+            "reasoning": ["effort": "none"],
+            "input": input,
+        ]
+        return try JSONSerialization.data(withJSONObject: body)
+    }
+
+    public static func parseReply(_ data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let output = root["output"] as? [[String: Any]] else { return nil }
+        for item in output where item["type"] as? String == "message" {
+            guard let content = item["content"] as? [[String: Any]] else { continue }
+            for part in content {
+                if let text = part["text"] as? String, !text.isEmpty { return text }
+            }
+        }
+        return nil
+    }
+}
+
+/// Clarification state: pipi asked a question, next utterance is the
+/// answer, with expiry. Pure logic, unit-tested.
+public struct ClarificationState: Equatable, Sendable {
+    public var question: String
+    public var context: String
+    public var expiresAt: Date
+    public init(question: String, context: String, now: Date = Date(),
+                ttl: TimeInterval = 120) {
+        self.question = question
+        self.context = context
+        self.expiresAt = now.addingTimeInterval(ttl)
+    }
+    public func isLive(now: Date = Date()) -> Bool { now < expiresAt }
+    /// Combine the original context with the user's answer.
+    public func resolvedGoal(answer: String) -> String {
+        context.isEmpty ? answer : "\(context)（补充：\(answer)）"
     }
 }

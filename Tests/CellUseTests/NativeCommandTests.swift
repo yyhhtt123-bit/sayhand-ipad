@@ -69,3 +69,25 @@ import Foundation
     let tools = try #require(root["tools"] as? [[String: Any]])
     #expect(tools.first?["name"] as? String == "intent")
 }
+
+@Test func chatIntentAndClarification() {
+    func payload(_ args: String) -> Data {
+        Data("""
+        {"output":[{"type":"function_call","name":"intent","arguments":\(args.debugDescription)}]}
+        """.utf8)
+    }
+    #expect(IntentRequest.parse(payload(
+        #"{"kind":"chat","name":"","goal":"","reason":"闲聊"}"#)) == .chat(reason: "闲聊"))
+    let clar = ClarificationState(question: "哪个 App？", context: "打开相册",
+                                  now: Date(timeIntervalSince1970: 0), ttl: 120)
+    #expect(clar.isLive(now: Date(timeIntervalSince1970: 60)))
+    #expect(!clar.isLive(now: Date(timeIntervalSince1970: 121)))
+    #expect(clar.resolvedGoal(answer: "照片") == "打开相册（补充：照片）")
+}
+
+@Test func chatReplyParseMock() {
+    let data = Data("""
+    {"output":[{"type":"message","content":[{"type":"output_text","text":"在呢，主人。"}]}]}
+    """.utf8)
+    #expect(ChatRequest.parseReply(data) == "在呢，主人。")
+}
