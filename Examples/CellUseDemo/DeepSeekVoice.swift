@@ -1,4 +1,5 @@
 import AVFoundation
+import CellUse
 import Foundation
 import Observation
 
@@ -143,11 +144,15 @@ final class VoiceSegmenter: @unchecked Sendable {
         /// speechStarted must be matched by a segment or this, or the
         /// controller's isSpeaking state sticks.
         var speechDiscarded = false
+        /// Throttled mic level (RMS) so the UI can show she is hearing.
+        var level: Float?
     }
 
     private let lock = NSLock()
     private let targetRate = 24000.0
-    private var noiseFloor: Float = 0.002
+    private var policy = VoiceActivityPolicy()
+    private var samplesSinceLevel = 0
+    private(set) var lastProcessUptime: TimeInterval = 0
     private var preRoll: [Int16] = []
     private var segment: [Int16] = []
     private var speaking = false
@@ -158,8 +163,13 @@ final class VoiceSegmenter: @unchecked Sendable {
     private var resamplePhase = 0.0
     private var previousSample: Float = 0
 
-    private var startThreshold: Float { max(noiseFloor * 3.5, 0.008) }
-    private var endThreshold: Float { max(noiseFloor * 2.0, 0.005) }
+    private var startThreshold: Float { policy.startThreshold }
+    private var endThreshold: Float { policy.endThreshold }
+
+    func bufferAge() -> TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return ProcessInfo.processInfo.systemUptime - lastProcessUptime
+    }
 
     func reset() {
         lock.lock()
@@ -173,6 +183,9 @@ final class VoiceSegmenter: @unchecked Sendable {
         peakRMS = 0
         resamplePhase = 0
         previousSample = 0
+        policy.reset()
+        samplesSinceLevel = 0
+        lastProcessUptime = ProcessInfo.processInfo.systemUptime
     }
 
     /// `samples` are mono Float in [-1, 1] at `sampleRate`.
@@ -190,6 +203,12 @@ final class VoiceSegmenter: @unchecked Sendable {
             sumSquares += value * value
         }
         let rms = sqrt(sumSquares / Float(chunk.count))
+        lastProcessUptime = ProcessInfo.processInfo.systemUptime
+        samplesSinceLevel += chunk.count
+        if samplesSinceLevel >= Int(targetRate / 4) {
+            samplesSinceLevel = 0
+            output.level = rms
+        }
 
         if !speaking {
             preRoll.append(contentsOf: chunk)
@@ -201,11 +220,7 @@ final class VoiceSegmenter: @unchecked Sendable {
                 loudStreak += 1
             } else {
                 loudStreak = 0
-                // Adapt only on clearly quiet frames so speech (or a loud
-                // room burst) does not raise the floor under the user.
-                if rms < startThreshold {
-                    noiseFloor = min(0.05, max(0.0005, noiseFloor * 0.98 + rms * 0.02))
-                }
+                policy.adapt(rms: rms)
             }
             // Two consecutive loud tap buffers (~85 ms at 48 kHz) start a
             // segment; the pre-roll keeps the onset that triggered it.
@@ -293,6 +308,7 @@ final class VoiceSegmenter: @unchecked Sendable {
 
 enum VoiceEvent: Sendable {
     case segment(Data)
+    case level(Float)
     case speechStarted
     case speechDiscarded
     case interrupted
@@ -318,6 +334,7 @@ final class DeepSeekVoiceListener {
     @ObservationIgnored private var continuation: AsyncStream<VoiceEvent>.Continuation?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var tapInstalled = false
+    @ObservationIgnored private var watchdog: Task<Void, Never>?
 
     enum Failure: Error {
         case permissionDenied
@@ -358,10 +375,13 @@ final class DeepSeekVoiceListener {
         isPaused = false
         isSpeaking = false
         installObservers()
+        startWatchdog()
         return stream
     }
 
     func stop() {
+        watchdog?.cancel()
+        watchdog = nil
         removeObservers()
         if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
@@ -428,6 +448,9 @@ final class DeepSeekVoiceListener {
                 }
             }
             let output = segmenter.process(samples: mono, sampleRate: buffer.format.sampleRate)
+            if let level = output.level {
+                continuation?.yield(.level(level))
+            }
             if output.speechStarted {
                 continuation?.yield(.speechStarted)
             }
@@ -464,6 +487,24 @@ final class DeepSeekVoiceListener {
     private func stopAfterFailure(_ message: String) {
         continuation?.yield(.failed(message))
         stop()
+    }
+
+    /// If audio buffers stop arriving while we claim to listen (route
+    /// change, engine stall), restart once; never sit silently deaf.
+    private func startWatchdog() {
+        watchdog?.cancel()
+        watchdog = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, self.isListening, !self.isPaused else { continue }
+                if self.segmenter.bufferAge() > 3 {
+                    if !self.restartEngine() {
+                        self.stopAfterFailure("麦克风没声音了，通话已结束。请回 App 重新开始通话。")
+                        return
+                    }
+                }
+            }
+        }
     }
 
     private func installObservers() {

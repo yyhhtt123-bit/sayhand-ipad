@@ -43,6 +43,8 @@ final class DeepSeekCallController {
     @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
     @ObservationIgnored private var speakingUntil = Date.distantPast
     var pendingConfirmWhat: String? { pendingConfirm?.what }
+    /// Live mic RMS for the level meter; proves she can hear.
+    private(set) var micLevel: Float = 0
     var showSettings = false
     var showSetup = false
 
@@ -271,18 +273,26 @@ final class DeepSeekCallController {
 
     private func handleVoiceEvent(_ event: VoiceEvent) {
         switch event {
+        case .level(let rms):
+            micLevel = rms
         case .speechStarted:
             listener.setSpeaking(true)
+            appendLog("听到声音…")
             resetIdleTimer()
         case .segment(let wav):
             listener.setSpeaking(false)
             resetIdleTimer()
             // Echo guard: ignore mic while pipi speaks + short tail,
             // so her own voice never triggers commands.
-            if Date() < speakingUntil { return }
+            if Date() < speakingUntil {
+                appendLog("（她说话时听到的声音已忽略）")
+                return
+            }
+            appendLog("识别中…")
             transcribe(wav)
         case .speechDiscarded:
             listener.setSpeaking(false)
+            appendLog("声音太短，没听清。")
         case .interrupted:
             appendLog("音频被打断（如来电），聆听已暂停。")
         case .resumed:
@@ -911,6 +921,16 @@ struct DeepSeekHome: View {
                     .foregroundStyle(controller.callActive ? .green : .secondary)
             }
             if controller.callActive {
+                HStack(spacing: 8) {
+                    Text("麦克风")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ProgressView(value: min(1, Double(controller.micLevel) * 12))
+                        .tint(controller.micLevel > 0.01 ? .green : .gray)
+                    Text(controller.listener.isSpeaking ? "听到你说话" : "聆听中")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Text(controller.model.liveScreenStatus)
                     .font(.caption)
                     .frame(maxWidth: .infinity, alignment: .leading)

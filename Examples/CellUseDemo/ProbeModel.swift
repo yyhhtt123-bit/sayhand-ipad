@@ -354,7 +354,7 @@ final class ProbeModel {
     func ingestLiveFrame(_ frame: RemoteDisplayFrame) {
         let now = frame.metadata.receivedAt
         var fingerprint: [UInt8] = []
-        if now.timeIntervalSince(lastFingerprintAt) > 0.25 {
+        if now.timeIntervalSince(lastFingerprintAt) > 1 {
             lastFingerprintAt = now
             fingerprint = Self.fingerprint(frame.image)
         }
