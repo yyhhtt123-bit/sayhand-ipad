@@ -450,7 +450,7 @@ final class DeepSeekCallController {
     private func submitGoal(_ goal: String, confirmedWhat: String? = nil) {
         // Native commands (返回桌面 / 打开X) run immediately, even in
         // this app and in landscape, and supersede any stuck task.
-        if DeepSeekAgent.isHomeGoal(goal) || DeepSeekAgent.openAppGoalName(goal) != nil {
+        if let native = NativeCommandMatcher.match(goal) {
             if taskRunning {
                 model.cancelDeepSeekTask()
                 taskRunning = false
@@ -458,14 +458,18 @@ final class DeepSeekCallController {
             }
             queuedGoal = nil
             queuedConfirmedWhat = nil
-            appendLog("立即执行：\(goal)")
+            appendLog("听到「\(goal)」，识别为：\(native.logDescription)，立即执行")
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let result = await self.model.performNativeDeepSeekCommand(goal: goal)
                 if result == true {
-                    self.appendLog("已执行：\(goal)。继续说话可下达下一个任务。")
+                    self.appendLog("已执行：\(native.logDescription)。继续说话可下达下一个任务。")
+                } else if case .openApp(let name) = native {
+                    let msg = "没找到这个 App：听到「\(goal)」，按「\(name)」查找没找到（未安装或名称对不上），或连接未就绪。"
+                    self.appendLog(msg)
+                    self.notifyIfBackground(title: "没找到这个 App", body: msg)
                 } else {
-                    self.appendLog("没能执行：\(goal)（连接未就绪或 App 名称对不上）。请确认 LocalDevVPN 已开启、App 名称无误后重试。")
+                    self.appendLog("没能执行：\(native.logDescription)（听到「\(goal)」），连接未就绪，请确认 LocalDevVPN 已开启。")
                 }
             }
             return

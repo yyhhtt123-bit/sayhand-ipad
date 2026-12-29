@@ -107,53 +107,20 @@ actor DeepSeekAgent: PhoneAgent {
     private var prepMs = 0
     private var modelMs = 0
 
-    /// Spoken/English aliases -> installed display name. The paired app
-    /// service matches display names locally; it accepts no bundle IDs.
+    /// Native-command recognition lives in CellUse.NativeCommandMatcher
+    /// (fuzzy short-command matching, app alias map incl. 相册->照片,
+    /// ASR homophones). These wrappers keep existing call sites.
     static func normalizedAppName(_ raw: String) -> String {
-        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let aliases = [
-            "wechat": "微信", "weixin": "微信", "qq": "QQ", "alipay": "支付宝",
-            "taobao": "淘宝", "jd": "京东", "douyin": "抖音", "tiktok": "抖音",
-            "kuaishou": "快手", "xiaohongshu": "小红书", "rednote": "小红书",
-            "bilibili": "哔哩哔哩", "b站": "哔哩哔哩", "settings": "设置",
-            "camera": "相机", "photos": "照片", "safari": "Safari",
-            "maps": "地图", "clock": "时钟", "weather": "天气",
-            "calendar": "日历", "notes": "备忘录", "music": "音乐",
-            "网易云": "网易云音乐", "高德": "高德地图", "百度": "百度",
-            "微博": "微博", "weibo": "微博", "钉钉": "钉钉", "飞书": "飞书",
-            "美团": "美团", "饿了么": "饿了么", "拼多多": "拼多多",
-        ]
-        return aliases[cleaned.lowercased()] ?? cleaned
+        NativeCommandMatcher.normalizedAppName(raw)
     }
 
-    /// "打开微信" / "开启QQ" / "启动抖音" -> app name, else nil.
-    /// Only when the whole goal is the open request.
     static func openAppGoalName(_ goal: String) -> String? {
-        var cleaned = goal.filter { !$0.isWhitespace && !"，。！？、,.!?~～".contains($0) }
-        for prefix in ["请帮我", "帮我", "请"] where cleaned.hasPrefix(prefix) {
-            cleaned = String(cleaned.dropFirst(prefix.count)); break
-        }
-        for verb in ["打开", "开启", "启动", "进入", "open"] where cleaned.lowercased().hasPrefix(verb) {
-            var name = String(cleaned.dropFirst(verb.count))
-            for suffix in ["app", "App", "APP", "应用", "软件"] where name.hasSuffix(suffix) {
-                name = String(name.dropLast(suffix.count)); break
-            }
-            guard !name.isEmpty, name.count <= 20 else { return nil }
-            return normalizedAppName(name)
-        }
+        if case .openApp(let name)? = NativeCommandMatcher.match(goal) { return name }
         return nil
     }
 
-    /// Goals that mean exactly "go to the Home Screen". Handled
-    /// deterministically with the native Home button — no model call,
-    /// no tapping around — then finished on the next frame.
     static func isHomeGoal(_ goal: String) -> Bool {
-        let cleaned = goal.filter { !$0.isWhitespace && !"，。！？、,.!?~～".contains($0) }
-        let phrases = ["返回桌面", "回到桌面", "回桌面", "返回主屏幕", "回到主屏幕",
-                       "回主屏幕", "退出到桌面", "回到首页", "返回首页", "回首页",
-                       "去桌面", "到桌面", "home", "homescreen"]
-        let lowered = cleaned.lowercased()
-        return phrases.contains { lowered == $0 || lowered == "请" + $0 || lowered == "帮我" + $0 }
+        NativeCommandMatcher.match(goal) == .home
     }
 
     init(key: String, goal: String, baseURL: String, model: String,
