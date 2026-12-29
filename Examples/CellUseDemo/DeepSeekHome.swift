@@ -465,6 +465,20 @@ final class DeepSeekCallController {
     }
 
     private func submitGoal(_ goal: String, confirmedWhat: String? = nil) {
+        // Mentioning 打开 is not a command: questions/hypotheticals are
+        // chat, ambiguous mentions ask first. Only clear imperatives run.
+        if confirmedWhat == nil {
+            switch IntentGuard.classify(goal) {
+            case .chat:
+                chatReply(to: goal)
+                return
+            case .ambiguous:
+                askClarification("主人，你是让我打开吗？打开哪个？", context: goal)
+                return
+            case .command:
+                break
+            }
+        }
         // High-confidence native commands run instantly, no model.
         if let native = NativeCommandMatcher.match(goal) {
             executeNative(native, heard: goal)

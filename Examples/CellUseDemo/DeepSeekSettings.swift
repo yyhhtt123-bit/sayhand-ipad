@@ -155,7 +155,7 @@ final class DeepSeekSettings {
         hasKeys = loadedKeys
         hasASRKey = Self.asrVault.read() != nil
         doubleSendOverride = defaults.object(forKey: "brain.doubleSend") as? Bool
-        ttsEnabled = defaults.object(forKey: "brain.tts") as? Bool ?? true
+        ttsEnabled = defaults.object(forKey: "brain.tts.v2") as? Bool ?? false
     }
 
     var config: Config { configs[provider] ?? Config(model: provider.defaultModel,
@@ -207,7 +207,7 @@ final class DeepSeekSettings {
         provider = newProvider
         if let ttsEnabled {
             self.ttsEnabled = ttsEnabled
-            UserDefaults.standard.set(ttsEnabled, forKey: "brain.tts")
+            UserDefaults.standard.set(ttsEnabled, forKey: "brain.tts.v2")
         }
         if let doubleSend {
             doubleSendOverride = doubleSend

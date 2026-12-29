@@ -29,3 +29,13 @@ import Testing
     #expect(ScreenQuestion.refersToScreen("Dock 里都有啥"))
     #expect(!ScreenQuestion.refersToScreen("今天天气怎么样"))
 }
+
+@Test func intentGuardMentionVsCommand() {
+    #expect(IntentGuard.classify("你告诉我应该打开什么") == .chat)
+    #expect(IntentGuard.classify("打开微信") == .command)
+    #expect(IntentGuard.classify("我想打开相册看图片") == .command)
+    #expect(IntentGuard.classify("打开微信会不会被封号") == .chat)
+    #expect(IntentGuard.classify("打开什么好") == .chat)
+    #expect(IntentGuard.classify("如果打开抖音会怎样") == .chat)
+    #expect(IntentGuard.classify("返回桌面") == .command)
+}
