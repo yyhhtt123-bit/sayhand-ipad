@@ -7,19 +7,19 @@ import Testing
     let t0 = Date(timeIntervalSince1970: 1000)
     let dark = [UInt8](repeating: 10, count: 256)
     let bright = [UInt8](repeating: 200, count: 256)
-    #expect(!stats.ingest(at: t0, fingerprint: dark))
-    #expect(!stats.ingest(at: t0.addingTimeInterval(0.1), fingerprint: dark))
-    #expect(stats.ingest(at: t0.addingTimeInterval(0.2), fingerprint: bright))
+    let c1 = stats.ingest(at: t0, fingerprint: dark); #expect(!c1)
+    let c2 = stats.ingest(at: t0.addingTimeInterval(0.1), fingerprint: dark); #expect(!c2)
+    let c3 = stats.ingest(at: t0.addingTimeInterval(0.2), fingerprint: bright); #expect(c3)
     #expect(stats.frameCount == 3)
     #expect(stats.isLive(now: t0.addingTimeInterval(0.5)))
     #expect(!stats.isLive(now: t0.addingTimeInterval(10)))
     #expect(stats.fps(now: t0.addingTimeInterval(0.2)) > 5)
     // Keyframe: first claim sends, identical screen does not re-send,
     // changed screen does.
-    #expect(stats.claimKeyframe(at: t0.addingTimeInterval(0.3)))
-    #expect(!stats.claimKeyframe(at: t0.addingTimeInterval(0.4)))
+    let first = stats.claimKeyframe(at: t0.addingTimeInterval(0.3)); #expect(first)
+    let second = stats.claimKeyframe(at: t0.addingTimeInterval(0.4)); #expect(!second)
     stats.ingest(at: t0.addingTimeInterval(0.5), fingerprint: dark)
-    #expect(stats.claimKeyframe(at: t0.addingTimeInterval(0.6)))
+    let third = stats.claimKeyframe(at: t0.addingTimeInterval(0.6)); #expect(third)
 }
 
 @Test func screenQuestionDetection() {
